@@ -38,6 +38,10 @@ var _last_mount:=Vector3.INF
 var _last_dir:=Vector3.ZERO
 var _recovering:=false
 var _inspected_gaze:=Vector3.ZERO
+var _ride_y:=INF
+var _ride_at:=Vector2.INF
+var _ride_delta:=0.
+var _ride_angle:=0.
 const FIELDS:=[56.0,18.5,8.1]
 const LENGTH:=1200.0
 const CLEARANCE:=.53
@@ -66,6 +70,10 @@ func reset(s:Dictionary)->void:
 	_last_dir=Vector3.ZERO
 	_recovering=false
 	_inspected_gaze=Vector3.ZERO
+	_ride_y=INF
+	_ride_at=Vector2.INF
+	_ride_delta=0.
+	_ride_angle=0.
 	pressure=0.
 	recoil=0.
 	roll=0.
@@ -128,6 +136,15 @@ func adjust_zoom(amount:int,s:Dictionary)->void:
 func _mount(base:Transform3D)->Vector3:
 	return base*Vector3(0.,2.97,-.25)+Vector3.UP*1.07
 
+func _level_mount(base:Transform3D)->Vector3:
+	var mount:=_mount(base)
+	var forward:=-base.basis.z
+	forward.y=0.
+	var level:=base.origin+forward.normalized()*.25
+	mount.x=lerpf(level.x,mount.x,.12)
+	mount.z=lerpf(level.z,mount.z,.12)
+	return mount
+
 func change_scope(tier:int,s:Dictionary)->void:
 	if free or tier==scope:return
 	stop_free()
@@ -138,11 +155,11 @@ func change_scope(tier:int,s:Dictionary)->void:
 		var base:Transform3D=s.pose
 		# The chase eye moves back along the NEW ray, through the mount.
 		# The arm length (including any wall compression) cancels out.
-		var spot:=_mount(base) if tier==0 else base*Vector3(-.16,2.46,-.32)
+		var spot:=_level_mount(base) if tier==0 else base*Vector3(-.16,2.46,-.32)
 		var aim:=vehicle_aim-spot
-		if aim.length_squared()>2.0 and aim.dot(gaze)>0. and not look_contact.is_empty():
+		if aim.length_squared()>2.0 and aim.dot(gaze)>0. and not look_contact.is_empty() and look_contact.get("kind","")!="smoke" and (vehicle_aim-base.origin).dot(gaze)>3.:
 			pan=atan2(-aim.x,-aim.z)
-			tilt=asin(clampf(aim.normalized().y,-1.,1.))
+			tilt=clampf(asin(clampf(aim.normalized().y,-1.,1.)),-.82,.54)
 	scope=clampi(tier,0,2)
 	lens.fov=FIELDS[scope]
 	sight_cooldown=0.
@@ -152,6 +169,11 @@ func trauma(intensity:float,firing:=false)->void:
 	if firing:
 		recoil=1.
 		flash_t=.145
+
+# A single, damped pitch response to a broken obstacle. No repeated random
+# shake while the tracks are still in contact with a wall.
+func bump(strength:float)->void:
+	_ride_delta=maxf(_ride_delta,clampf(strength,0.,1.)*.18)
 
 func magnification()->float:
 	return tan(deg_to_rad(FIELDS[0]*.5))/tan(deg_to_rad(FIELDS[scope]*.5))
@@ -215,22 +237,40 @@ func _camera_pose(dt:float,s:Dictionary,land)->void:
 	if optic:
 		origin=base*Vector3(-.16,2.46,-.32)
 		_last_mount=Vector3.INF
+		_ride_y=INF
 		near_cover=false
-		desired_roll=clampf(-base.basis.x.y*.14,-.05,.05)
+		desired_roll=clampf(-base.basis.x.y*.02,-.008,.008)
 	else:
-		mount=_mount(base)
+		mount=_level_mount(base)
+		# Filter suspension travel, not steering. Re-anchor on a cut, so the
+		# spring cannot drag the boom through a wall at the start of a sortie.
+		var at:=Vector2(base.origin.x,base.origin.z)
+		if not is_finite(_ride_y) or _ride_at.distance_squared_to(at)>4. or absf(mount.y-_ride_y)>1.4:
+			_ride_y=mount.y
+		elif dt>0.:
+			_ride_y=lerpf(_ride_y,mount.y,1.-exp(-dt*9.))
+		_ride_at=at
+		var raw_mount:=_mount(base)
+		mount.y=clampf(_ride_y,mount.y-.26,mount.y+.26)
 		origin=_chase(mount,gaze,land,dt)
-		desired_roll=clampf(-base.basis.x.y*.185,-.087,.087)
+		mount=raw_mount
+		desired_roll=clampf(-base.basis.x.y*.06,-.022,.022)
 	roll=lerpf(roll,desired_roll,1.-exp(-dt*4.8))
 	var speed_blend:=smoothstep(.5,13.,speed)
-	var drive_noise:float=(.00055+.00156*speed_blend) if not optic else .00028*speed_blend
-	var jolts:float=pressure*pressure*(.0042 if optic else .014)
-	var sway:float=shake_amount*(drive_noise+jolts)
+	var ride:float=shake_amount*speed_blend*(.000024 if optic else .00015)
+	var sway:float=shake_amount*pressure*pressure*(.0023 if optic else .008)
 	var kick:=shake_amount*recoil
-	var dx:=sway*(sin(88.*phase)+.4*sin(127.*phase))
-	var dy:=sway*(cos(104.*phase)+.39*cos(43.*phase))
+	# Closed form of a critically damped spring. One bump returns to zero
+	# without ringing at any render rate.
+	var damp:=exp(-13.*dt)
+	var slope:=_ride_delta+13.*_ride_angle
+	_ride_angle=(_ride_angle+slope*dt)*damp
+	_ride_delta=(_ride_delta-13.*slope*dt)*damp
+	var dx:=sway*(sin(39.*phase)+.28*sin(57.*phase))+ride*.36*sin(7.1*phase)
+	var dy:=sway*(cos(47.*phase)+.27*cos(29.*phase))+ride*sin(9.3*phase)
+	dy-=shake_amount*_ride_angle*(.16 if optic else 1.)
 	origin-=gaze*kick*(.24 if not optic else .014)
-	origin+=Vector3.UP*sway*1.75*sin(37.*phase)
+	origin+=Vector3.UP*sway*1.30*sin(24.*phase)
 	if not optic:
 		# Floor correction, recoil and vertical sway can move the eye off the
 		# original segment. Check the final pose before publishing either ray.
@@ -262,10 +302,24 @@ func advance(dt:float,s:Dictionary,land,battle)->void:
 		var corrected:Vector3=vehicle_aim
 		if not range_auto:corrected=ray_origin+gaze*zero
 		elif distance>875.:corrected=ray_origin+gaze*875.
-		if distance<4.:corrected=ray_origin+gaze*6.
-		var sol:Dictionary=battle.solution(corrected)
-		target_angles=Vector2(sol.get("yaw",pan),sol.get("pitch",tilt))
-		has_solution=sol.get("in_range",true)
+		# A chase camera can be up to 14.8 m behind the turret. Smoke is an
+		# occluder, never a physical aim point. With a very near obstacle the
+		# contact can even be behind the gun. Keep the commanded bearing in
+		# both cases, but still display the honest obstruction and trace.
+		var forward:=aim_dir(pan,0.)
+		var pivot:Vector3=s.pose.origin
+		var too_close:bool=(corrected-pivot).dot(forward)<4.7
+		var opaque:bool=range_auto and look_contact.get("kind","")=="smoke"
+		if too_close or opaque:
+			target_angles=Vector2(pan,tilt)
+			has_solution=false
+		else:
+			var sol:Dictionary=battle.solution(corrected)
+			target_angles=Vector2(sol.get("yaw",pan),sol.get("pitch",tilt))
+			has_solution=sol.get("in_range",true)
+			if not target_angles.is_finite() or absf(angle_difference(pan,target_angles.x))>PI*.48:
+				target_angles=Vector2(pan,tilt)
+				has_solution=false
 		impact_pred=battle.trace(0,930.)
 		predicted=impact_pred.get("p",s.muzzle+s.direction*200.)
 	reticle_position=s.muzzle+s.direction*clampf(distance,8.,650.)

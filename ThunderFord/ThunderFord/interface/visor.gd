@@ -5,6 +5,21 @@ const RANGE_TIPS:=["Сведи кольца · ","1 ББ  2 ОФ"," · Посл�
 const DRIVE_TIPS:=["WASD"," Движение  ·  ","ПКМ"," Прицел  ·  ","ЛКМ"," Выстрел  ·  ","M"," Карта без паузы  ·  ","H"," Скрыть"]
 const OPTIC_TIPS:=["Колесо"," Масштаб  ·  ","V"," Поправка  ·  ","C"," Удерживай для обзора  ·  ","ПКМ"," Выйти  ·  ","H"," Скрыть"]
 const LOOK_TIPS:=["Отпусти ","C"," для наведения  ·  ","M"," Карта без паузы  ·  ","H"," Скрыть"]
+# The only persistent graphics are the two existing optical gradients and
+# these immutable outlines. All instruments are in the shared page coordinates.
+const AMBER:=Color("ffc354")
+const READY:=Color("a7e6c4")
+const HALO:=Color("07100ecd")
+const FACE:=Color("f8f1dc")
+const WATER_NOTICE:=1.5 # Advisory depth only. The simulation owns flood time.
+const FLOOD_SECONDS:=10.0
+const KEYS:=["1","2","Q","F"]
+const SUPPLIES:=["ББ","ОФ","Дым","Тушить"]
+const CARDINAL:=["С","СВ","В","ЮВ","Ю","ЮЗ","З","СЗ"]
+var _hull_outline:=PackedVector2Array([Vector2(-21,-44),Vector2(-15,-51),Vector2(15,-51),Vector2(21,-44),Vector2(21,49),Vector2(17,55),Vector2(-17,55),Vector2(-21,49),Vector2(-21,-44)])
+var _turret_outline:=PackedVector2Array([Vector2(-17,-9),Vector2(-10,-18),Vector2(10,-18),Vector2(17,-9),Vector2(19,10),Vector2(12,19),Vector2(-12,19),Vector2(-19,10),Vector2(-17,-9)])
+var _ap_nose:=PackedVector2Array([Vector2(6,-6),Vector2(15,-5),Vector2(24,-3),Vector2(32,0),Vector2(24,3),Vector2(15,5),Vector2(6,6),Vector2(6,-6)])
+var _he_nose:=PackedVector2Array([Vector2(-1,-7),Vector2(12,-7),Vector2(18,-6),Vector2(26,-2.5),Vector2(26,2.5),Vector2(18,6),Vector2(12,7),Vector2(-1,7),Vector2(-1,-7)])
 const REPAIR_SPEED_LIMIT:=.24 # Vehicle.cooldown starts work below this speed.
 var compact_score:=FontVariation.new()
 var vignette:GradientTexture2D
@@ -37,7 +52,9 @@ func _draw()->void:
 	match game.screen:
 		Mode.YARD:yard()
 		Mode.SORTIE:
-			if game.planning:battle_map()
+			if game.planning:
+				battle_map()
+				_water(game.units[0],true)
 			else:_instruments()
 		Mode.BREAK:pause_menu()
 		Mode.RESULT:record_card()
@@ -56,30 +73,30 @@ func to_screen(p:Vector3)->Vector2:
 	if cam.is_position_behind(p):return Vector2.INF
 	return cam.unproject_position(p)*Vector2(width,height)/cam.get_viewport().get_visible_rect().size
 
+func _hair(a:Vector2,b:Vector2,tint:Color,weight:=1.4)->void:
+	stroke(a,b,HALO,weight+2.)
+	stroke(a,b,tint,weight)
+
 func _heading_ticks(view:float)->void:
 	var degrees:=fposmod(-rad_to_deg(view),360.)
-	var k:=4.52
-	var py:=32.
-	var major:=[ "С","СВ","В","ЮВ","Ю","ЮЗ","З","СЗ" ]
-	for i in range(floori(degrees/5.)-11,floori(degrees/5.)+13):
-		var x:=mid.x+(i*5.-degrees)*k
+	var first:=floori(degrees/5.)
+	for i in range(first-9,first+11):
+		var x:=mid.x+(i*5.-degrees)*5.04
+		var a:=1.-smoothstep(165.,241.,absf(mid.x-x))
+		if a<.02:continue
 		var d:=posmod(i*5,360)
-		var a:=1.-smoothstep(148.,250.,absf(mid.x-x))
-		var c:=Color(BONE,a)
-		if d%15==0 and a>.42:
-			var label:=str(d)
-			if d%45==0:label=major[floori(d/45.)]
-			word(x,py,label,15,BONE,numeric,1,true)
-		var v:=Vector2(x,py+6.)
-		stroke(v,v+Vector2(0.,9. if d%15==0 else 4.),Color(BLACK,.76*a),3.)
-		stroke(v,v+Vector2(0.,9. if d%15==0 else 4.),c,1.2)
-	var tip:=Vector2(mid.x,py+10.)
-	poly(PackedVector2Array([tip,tip+Vector2(-4,8),tip+Vector2(4,8)]),GOLD)
-	word(mid.x,py+34.,"%03d°"%posmod(roundi(degrees),360),15,GOLD,numeric,1,true)
+		if d%15==0 and a>.35:
+			var label:String=CARDINAL[d/45] if d%45==0 else str(d)
+			word(x,29.,label,16,Color(FACE,a),numeric,1,true)
+		var p:=Vector2(x,36.)
+		_hair(p,p+Vector2.DOWN*(12. if d%15==0 else 6.),Color(FACE,a),1.4)
+	var tip:=Vector2(mid.x,44.)
+	poly(PackedVector2Array([tip,tip+Vector2(-5,10),tip+Vector2(5,10)]),AMBER)
+	word(mid.x,73.,"%03d°"%posmod(roundi(degrees),360),17,AMBER,numeric,1,true)
 
 func _bearing_arrow(p:Vector3,caption:String,ink:Color,side:=false)->void:
 	var pos:=to_screen(p)
-	var inner:=Rect2(116.,154.,width-232.,height-383.)
+	var inner:=Rect2(116.,184.,width-232.,height-431.)
 	var angle:float=atan2(-(p.x-game.camera.global_position.x),-(p.z-game.camera.global_position.z))
 	var offset:=wrapf(angle-game.rig.pan,-PI,PI)
 	var inside:=pos.is_finite() and inner.has_point(pos)
@@ -179,52 +196,93 @@ func _ally_in_sight()->bool:
 		if not Impact.contact(v,origin,origin+rig.gaze*reach).is_empty():return true
 	return false
 
+# The view cross belongs to the camera. The small sight belongs to the bore,
+# including parallax at the measured range. A trace hit is not a gun direction.
+func _bore(s:Dictionary)->Vector2:
+	var reach:=clampf(float(game.rig.distance),8.,650.)
+	return to_screen(s.muzzle+s.direction*reach)
+
+func _loaded(s:Dictionary)->float:
+	return 1.-clampf(float(s.loading)/maxf(.001,float(s.cycle)),0.,1.)
+
+func _gun_mark(s:Dictionary,optic:bool)->void:
+	var p:=_bore(s)
+	var tint:=READY if s.ready else AMBER
+	var blocked:bool=s.stun>.01 or s.fixing or s.crew[1]<0 or s.faults.has("gun") or s.faults.has("breech")
+	if blocked:tint=enemy
+	var radius:=minf(height*.38,width*.34)
+	var safe:=Rect2(mid-Vector2(width*.29,radius*.72),Vector2(width*.58,radius*1.44))
+	if game.field_panel:
+		safe.position.x=440.
+		safe.size.x=width*.79-440.
+	if not p.is_finite() or not safe.has_point(p) or (optic and p.distance_to(mid)>radius):
+		var v:=p-mid
+		if not p.is_finite():
+			var axis:Vector3=game.camera.global_basis.transposed()*s.direction
+			v=Vector2(axis.x,-axis.y)
+			if v.length_squared()<.0001:v=Vector2.DOWN
+		var unit:=v.normalized()
+		var dx:=safe.end.x-mid.x if unit.x>0. else mid.x-safe.position.x
+		var extent:=minf(dx/maxf(.001,absf(unit.x)),safe.size.y*.5/maxf(.001,absf(unit.y)))
+		var edge:=mid+unit*(minf(radius,extent) if optic else extent)
+		for signum in [-1.,1.]:_hair(edge,edge-unit*10.+unit.orthogonal()*signum*6.,tint,2.)
+		return
+	var r:=9. if optic else 10.
+	var spread:=clampf(game.rig.drift*height/(2.*tan(deg_to_rad(game.camera.fov*.5))),0.,28.)
+	ring(p,r,HALO,3.6)
+	ring(p,r,tint,1.65)
+	for signum in [-1.,1.]:
+		if spread>4.:
+			var side:float=0. if signum>0. else PI
+			ring(p,r+spread,Color(tint,.78),1.55,side-.33,side+.33)
+		if blocked:
+			_hair(p+Vector2(-4,-4.*signum),p+Vector2(4,4.*signum),tint)
+		elif not optic or p.distance_squared_to(mid)>16.:
+			_hair(p+Vector2(0,-2.5),p+Vector2(4.*signum,2.),tint,1.5)
+
 func _sight(optic:bool)->void:
 	var rig=game.rig
 	var vehicle:Dictionary=game.units[0]
 	var target:Dictionary=rig.look_contact
 	var impact:Dictionary=rig.impact_pred
-	var c:=Color(BONE,.9)
 	if optic:_glass_scale()
 	else:
-		compass_cross(mid,16.,INK)
-		compass_cross(mid,15.,BONE)
-		disk(mid,1.69,BONE)
-	var pos:=to_screen(rig.predicted)
+		for dir in [Vector2.UP,Vector2.RIGHT,Vector2.DOWN,Vector2.LEFT]:
+			_hair(mid+dir*7.,mid+dir*17.,FACE,1.9)
+		disk(mid,2.15,HALO)
+		disk(mid,1.15,FACE)
+	_gun_mark(vehicle,optic)
+	if vehicle.loading>0.:
+		var radius:=30. if not optic else 25.
+		var start:=-PI*.5
+		var stop:=start+TAU*_loaded(vehicle)
+		ring(mid,radius,HALO,4.8)
+		ring(mid,radius,Color(BONE,.37),1.25)
+		ring(mid,radius,AMBER,3.,start,stop)
+		disk(mid+Vector2.RIGHT.rotated(stop)*radius,2.2,AMBER)
+		var seconds:=ceilf(vehicle.loading*10.)*.1
+		word(mid.x-48.,mid.y+(83. if optic else 39.),("%.1f с"%seconds).replace(".",","),16,AMBER,numeric,2,true)
 	if rig.free or rig.easing>.01:
 		word(mid.x,mid.y-85.,"СВОБОДНЫЙ ОБЗОР",15,GOLD,head,1,true)
 		return
-	if not pos.is_finite():
-		pos=to_screen(rig.reticle_position)
-	if pos.is_finite():
-		var edge:=Rect2(Vector2(109.,125.),Vector2(width-218.,height-274.))
-		var limited:=at_edge(edge,pos)
-		var rad:=clampf(8.+rig.drift*height/(2.*tan(deg_to_rad(game.camera.fov*.5))),9.,39.)
-		if not optic:rad=maxf(12.,rad)
-		var tint:=LIME if vehicle.ready else GOLD
-		if vehicle.stun>.01 or vehicle.fixing or vehicle.crew[1]<0 or vehicle.faults.has("gun") or vehicle.faults.has("breech"):tint=FAULT
-		if not edge.has_point(pos):
-			diamond(limited,8.,Color(INK,.7))
-			diamond(limited,8.,tint,false)
-		else:
-			ring(pos,rad,Color(INK,.68),3.2)
-			ring(pos,rad,tint,1.33)
-			if vehicle.loading>.001:
-				var u:=1.-clampf(vehicle.loading/maxf(.1,vehicle.cycle),0.,1.)
-				ring(pos,rad+3.,GOLD,2.25,-PI*.5,-PI*.5+TAU*u)
-			if not optic:disk(pos,1.7,tint)
+	# Keep the ballistic point only for unobscured terrain or cover.
+	var smoke:bool=target.get("kind","")=="smoke"
+	if not smoke and not impact.is_empty() and int(impact.get("victim",-1))<0:
+		var spot:=to_screen(rig.predicted)
+		if spot.is_finite() and spot.distance_to(mid)<height*.23 and spot.distance_squared_to(mid)>25.:
+			disk(spot,2.7,HALO)
+			disk(spot,1.65,FACE)
 	var dist:=int(roundf(rig.distance))
 	var range_label:="—" if dist>930 or target.get("kind","")=="" else ("%d м"%dist)
-	if target.get("kind","")=="smoke":range_label="Дым"
+	if smoke:range_label="Дым"
 	if optic:
 		word(mid.x+47.,mid.y+59.,range_label,19,BONE,numeric,0,true)
 		var sel:="АВТО" if rig.range_auto else "%d м"%roundi(rig.zero)
 		word(mid.x-47.,mid.y+59.,sel,16,GOLD,numeric,2,true)
-		var mag:float=rig.magnification()
-		word(mid.x,mid.y-124.,"× %.1f"%mag,15,BONE,numeric,1,true)
+		word(mid.x,mid.y-124.,"× %.1f"%rig.magnification(),15,BONE,numeric,1,true)
 	else:
-		word(mid.x+38.,mid.y+35.,range_label,16,c,numeric,0,true)
-	if vehicle.loading>0.:word(mid.x-38.,mid.y+(82. if optic else 35.),"%.1f с"%vehicle.loading,16,GOLD,numeric,2,true)
+		word(mid.x+49.,mid.y+32.,range_label,17,FACE,numeric,0,true)
+
 	if _ally_in_sight():
 		var warning:="СОЮЗНИК В ПРИЦЕЛЕ"
 		var w:=measure(warning,16,head)+24.
@@ -233,7 +291,7 @@ func _sight(optic:bool)->void:
 		word(mid.x,mid.y-98.,warning,16,friend,head,1)
 	var obstacle:bool=impact.get("kind","") in ["stone","metal","wood","glass"]
 	var close_range:float=impact.get("distance",999.)
-	if obstacle and close_range<45. and close_range+14.<rig.distance and impact.get("victim",-1)==-1 and absf(angle_difference(vehicle.yaw+vehicle.turn,rig.target_angles.x))<.017:
+	if not smoke and obstacle and close_range<45. and close_range+14.<rig.distance and impact.get("victim",-1)==-1 and absf(angle_difference(vehicle.yaw+vehicle.turn,rig.target_angles.x))<.017:
 		word(mid.x,mid.y+104.,"На пути преграда",15,GOLD,strong,1,true)
 	if rig.flash_t>0.:
 		var a:float=rig.flash_t/.145*.177
@@ -259,77 +317,153 @@ func _range_progress(s:Dictionary,x:float,y:float)->void:
 
 func _task()->void:
 	var s:Dictionary=game.stats
-	var cfg:Ops=game.cfg
-	var x:=37.
-	var y:=45.
-	var title:String=Ops.MODES[cfg.mission].to_upper()
-	wash(Rect2(0,13,486,103),Color(BLACK,.73),Color(BLACK,0.))
-	word(x,y,title,19,BONE,head,0,true)
-	word(width-39.,y+8.,Ops.clock_text(s.clock),18,BONE,numeric,2,true)
-	word(width-39.,y+34.,"Esc   Пауза",16,BONE,strong,2,true)
-	if cfg.mission==3:
-		block(x-14.,y-17.,3.,69. if cfg.hints else 44.,GOLD)
-		_range_progress(s,x,y+27.)
-		return
-	var p:Vector2=game.units[0].p
-	var d:float=p.distance_to(s.objective)
-	var text:String
-	var color:=GOLD
-	if cfg.mission==1:
-		text="Волна %d из %d   /   Осталось %s"%[s.wave,s.waves,Ops.clock_text(s.remaining,true)]
-		if s.progress>.01:
-			text="Захват врагом   %d %%"%roundi(s.progress*100.)
+	var mission:int=game.cfg.mission
+	var x:=80.
+	var title:String=Ops.MODES[mission].to_upper()
+	var index:=str(s.wave if mission==1 else s.step+1)
+	var color:=AMBER
+	var progress:=clampf(float(s.progress),0.,1.)
+	var text:=""
+	if mission==3:
+		index="П"
+	elif mission==1:
+		text="Волна %d из %d   /   %s"%[s.wave,s.waves,Ops.clock_text(s.remaining,true)]
+		if progress>0.:
+			text="Волна %d   /   Захват врагом  %d %%   /   %s"%[s.wave,roundi(progress*100.),Ops.clock_text(s.remaining,true)]
 			color=enemy
-	elif d>s.radius:
-		text=s.goal_name+"    /    %d м"%roundi(d)
-	elif s.contested:
-		text="Противник на рубеже"
-		color=enemy
 	else:
-		text="Захват   %d %%"%roundi(s.progress*100.)
-		color=LIME
-	block(x-14.,y-17.,3.,44.,color)
-	word(x,y+27.,text,17,color,strong,0,true,357.)
-	if cfg.mission==2:
-		for i in 3:
-			var u:float=1. if i<s.step else (s.progress if i==s.step else 0.)
-			block(x+i*87.,y+40.,82.,4.,Color(BONE,.26))
-			block(x+i*87.,y+40.,82.*u,4.,LIME)
-	elif s.progress>.0:
-		block(x,y+40.,252.,4.,Color(BONE,.29))
-		block(x,y+40.,252.*s.progress,4.,color)
-	
-func _dial(s:Dictionary)->void:
-	var p:=Vector2(102.,height-104.)
-	disk(p,74.,Color(BLACK,.63))
-	ring(p,69.,Color(BONE,.32),1.3)
-	for i in 32:
-		var dir:=Vector2.UP.rotated(TAU*i/32.)
-		stroke(p+dir*62.,p+dir*(56. if i%4==0 else 59.),Color(BONE,.61))
-	var az:float=s.yaw-game.rig.pan
-	var armor:=PackedVector2Array()
-	for v in [Vector2(-15,-29),Vector2(-11,-36),Vector2(11,-36),Vector2(15,-29),Vector2(15,32),Vector2(-15,32),Vector2(-15,-29)]:
-		armor.append(p+v.rotated(-az))
-	poly(armor.slice(0,6),Color(BONE,.34))
-	draw_polyline(armor,SOFT,1.45,true)
+		var d:float=game.units[0].p.distance_to(s.objective)
+		if d>s.radius:text="%s     %d м"%[s.goal_name,roundi(d)]
+		elif s.contested:
+			text="Противник на рубеже"
+			color=enemy
+		else:
+			text="Захват   %d %%"%roundi(progress*100.)
+			color=READY
+	var pin:=Vector2(44.,44.)
+	diamond(pin,19.,Color(INK,.65))
+	diamond(pin,18.,color,false)
+	word(pin.x,pin.y+6.,index,18,color,numeric,1,true)
+	_hair(Vector2(71,24),Vector2(71,68),Color(BONE,.8),1.)
+	word(x+4.,42.,title,21,FACE,head,0,true,328.)
+	var line_y:=45. if game.cfg.show_fps else 35.
+	word(width-35.,line_y+6.,Ops.clock_text(s.clock),18,FACE,numeric,2,true)
+	word(width-35.,line_y+32.,"Esc   Пауза",16,BONE,strong,2,true)
+	if mission==3:
+		_range_progress(s,32.,84.)
+		return
+	word(x+4.,67.,text,17,FACE if color==AMBER else color,strong,0,true,minf(373.,mid.x-336.))
+	# Three separately filled spans describe the raid's three capture points.
+	var spans:=3 if mission==2 else 1
+	var w:=228./spans
+	for i in spans:
+		var u:=1. if i<s.step else (progress if i==s.step else 0.)
+		var a:=Vector2(x+4.+i*(w+6.),83.)
+		_hair(a,a+Vector2.RIGHT*w,Color(FACE,.72),1.5)
+		block(a.x,a.y-1.5,w*u,3.,color)
+		var divisions:=20 if spans==1 else 5
+		for j in range(divisions+1):
+			var tick:=a+Vector2.RIGHT*w*j/divisions
+			var half:=4. if j%5==0 else 2.4
+			stroke(tick+Vector2.UP*half,tick+Vector2.DOWN*half,FACE,1.1)
+
+# Display-only speed bands in km/h. No simulated gearbox or speed changes.
+func _drive_gear(speed:float)->String:
+	var kph:=roundi(speed*3.6)
+	if kph<0:return "R"
+	if kph==0:return "N"
+	if kph<8:return "1"
+	if kph<16:return "2"
+	if kph<25:return "3"
+	if kph<35:return "4"
+	return "5"
+
+func _local(p:Vector2,rotation:=0.)->void:
+	draw_set_transform(p*scale_px,rotation,Vector2.ONE*scale_px)
+
+func _module(s:Dictionary,key:String,good:Color)->Color:
+	if s.faults.has(key) or (key=="fuel" and s.blaze>0.):return enemy
+	return good
+
+func _chassis(s:Dictionary,p:Vector2)->void:
+	var az:=wrapf(float(game.rig.pan)-s.yaw,-PI,PI)
+	var turn:=wrapf(-float(s.turn),-PI,PI)
+	_local(p,az)
+	# Hull and turret are independently oriented relative to the camera.
+	# The arc shows their signed angular separation even in free look.
+	var pivot:=Vector2.ZERO
+	var end:=maxf(1.12,turn)
+	var start:=minf(-1.12,turn)
+	ring(pivot,82.,HALO,3.6,start-PI*.5,end-PI*.5)
+	ring(pivot,82.,BONE,1.3,start-PI*.5,end-PI*.5)
+	ring(pivot,82.,AMBER,2.5,minf(.0,turn)-PI*.5,maxf(.0,turn)-PI*.5)
+	for i in range(-6,7):
+		var n:=Vector2.UP.rotated(i*PI/18.)
+		stroke(n*78.,n*(88. if i%3==0 else 85.),FACE,1.3)
+	poly(_hull_outline,Color(INK,.81))
+	draw_polyline(_hull_outline,BONE,1.65,true)
 	for j in 2:
-		var x:=float(j*2-1)*19.
-		var ink:=_gear_color(s,"left" if j==0 else "right")
-		stroke(p+Vector2(x,-32.).rotated(-az),p+Vector2(x,32.).rotated(-az),ink,6.5)
-	disk(p,13.2,PINE)
-	ring(p,13.2,_gear_color(s,"ring"),1.8)
-	var barrel:=p+Vector2.UP.rotated(-az-s.turn)*54.
-	stroke(p,barrel,INK,6.)
-	stroke(p,barrel,_gear_color(s,"gun"),3.)
-	var x:=p.x+94.
-	var y:=p.y-30.
-	word(x,y,Ops.VEHICLES[s.type],16,BONE,head,0,true)
-	var value:="%d"%roundi(s.speed*3.6)
-	word(x+53.,y+49.,value,43,BONE,display,2,true,67.)
-	word(x+66.,y+49.,"км/ч",16,BONE,strong,0,true)
+		var signum:=j*2.-1.
+		var x:=signum*28.
+		var tread:=_module(s,"left" if j==0 else "right",READY)
+		var track:=Rect2(x-5.6,-50.,11.2,102.)
+		draw_rect(track,HALO)
+		border(track,tread,1.4)
+		for i in 10:
+			block(x-4.,-48.+10.*i,8.,8.,Color(tread,.78))
+		if tread==enemy:
+			block(x-7.,-10.,14.,20.,INK)
+			for k in [-1.,1.]:stroke(Vector2(x-6.,k*7.),Vector2(x+6.,-k*7.),enemy,2.5)
+		var fan:=Vector2(signum*9.,38.)
+		var motor:=_module(s,"motor",BONE)
+		ring(fan,7.4,motor,1.5)
+		for i in range(-1,2):
+			var d:=Vector2(i*3.,0.)
+			stroke(fan+d+Vector2.UP*5.,fan+d+Vector2.DOWN*5.,motor,1.)
+		stroke(Vector2(signum*17.,23.),Vector2(signum*17.,29.),_module(s,"fuel",READY),3.)
+	border(Rect2(-13,-45,26,9),_module(s,"gear",BONE),1.65)
+	for i in range(-2,3):
+		stroke(Vector2(i*5.,22.),Vector2(i*5.,27.),_module(s,"rack",BONE),2.7)
+	_local(p,az+turn)
+	poly(_turret_outline,STEEL)
+	draw_polyline(_turret_outline,FACE,1.4,true)
+	ring(pivot,15.,_module(s,"ring",BONE),2.)
+	var gun:=_module(s,"gun",FACE)
+	block(-3.,-69.,6.,66.,INK)
+	border(Rect2(-2.6,-68,5.2,63),gun,1.6)
+	block(-4.,-70.,8.,3.,gun)
+	border(Rect2(-5.,-7.,10.,11.),_module(s,"breech",READY),1.9)
+	poly(PackedVector2Array([Vector2(-5,-77),Vector2(0,-88),Vector2(5,-77)]),AMBER)
+	_local(Vector2.ZERO)
+
+func _dial(s:Dictionary)->void:
+	var p:=Vector2(114.,height-102.)
+	_chassis(s,p)
+	var x:=220.
+	_hair(Vector2(x-15.,height-163.),Vector2(x-15.,height-40.),Color(BONE,.78),1.)
+	word(x,height-149.,Ops.VEHICLES[s.type],18,FACE,head,0,true)
+	_key_tag(Vector2(x+106.,height-156.),"X",BONE)
+	var speed:="%d"%roundi(s.speed*3.6)
+	var w:=word(x,height-109.,speed,42,FACE,display,0,true,79.)
+	word(x+w+8.,height-111.,"км/ч",16,FACE,strong,0,true)
+	word(x+2.,height-85.,_drive_gear(s.speed),19,AMBER,head,0,true)
+	var degrees:=roundi(rad_to_deg(wrapf(-float(s.turn),-PI,PI)))
+	var axis:=Vector2(x+49.,height-91.)
+	ring(axis,5.,BONE,1.4)
+	_hair(axis,axis+Vector2.UP.rotated(-s.turn)*10.,BONE,1.7)
+	word(x+118.,height-85.,("%+d°"%degrees) if degrees else "0°",16,BONE,numeric,2,true)
+	_hair(Vector2(x,height-78.),Vector2(x+119.,height-78.),Color(BONE,.66),1.)
 	station=s
-	for j in 4:_crew_marker(Vector2(x+11.+j*30.,y+78.),j,10.2)
-	cap(x+128.,y+82.,"X",BONE,25.,14)
+	for i in 4:
+		var mark:=Vector2(x+9.+i*33.,height-64.)
+		var tint:=_gear_color(s,"crew"+str(i))
+		if tint==FAULT:tint=enemy
+		elif tint==CREW_TINT:tint=READY
+		disk(mark,8.,HALO)
+		ring(mark,6.7,tint,1.25)
+		if s.crew[i]<0:stroke(mark+Vector2(-5,5),mark+Vector2(5,-5),tint,2.)
+		else:disk(mark,4.,tint)
+		word(mark.x,height-42.,Ops.STATIONS[i],14,tint if s.crew[i]!=i else FACE,head,1,true)
 
 func _tips(parts:Array,first_key:int)->void:
 	# Measure the actual runs, including spaces at a colour boundary.
@@ -387,7 +521,7 @@ func _condition(s:Dictionary)->bool:
 	else:return false
 	var x:=mid.x-245.
 	var y:=height-149.
-	block(x,y,490.,41.,Color(BLACK,.94))
+	block(x,y,490.,41.,Color(BLACK,.71))
 	block(x,y,4.,41.,tint)
 	word(x+17.,y+27.,title,18,tint,head,0,true,142. if seconds>0. else 210.)
 	if seconds>0.:
@@ -399,45 +533,119 @@ func _condition(s:Dictionary)->bool:
 	word(dx,y+27.,action,17,BONE,strong,0,true,x+478.-dx)
 	return true
 
+func _key_tag(p:Vector2,key:String,c:Color)->void:
+	var box:=Rect2(p-Vector2(12,9),Vector2(24,18))
+	draw_rect(box,HALO)
+	border(box,Color(c,.93),1.25)
+	word(p.x,p.y+5.,key,15,c,numeric,1)
+
+# Both cartridges face right. Long, tapered AP and the banded HE with
+# a short fuse stay distinct when colour cues or labels are unavailable.
+func _cartridge(ap:bool,c:Color)->void:
+	var nose:=_ap_nose if ap else _he_nose
+	var casing:=Rect2(-29.,-6.5,33. if ap else 26.,13.)
+	draw_rect(casing,HALO)
+	border(casing,c,1.7)
+	block(-32.,-8.5,3.,17.,c)
+	block(-26.,-4.5,casing.size.x-5.,9.,Color(c,.78))
+	block(-24.,-3.8,casing.size.x-9.,1.7,c)
+	poly(nose,Color(INK,.77))
+	draw_polyline(nose,c,1.9,true)
+	if ap:
+		stroke(Vector2(9,-2),Vector2(23,-.3),c,1.8)
+	else:
+		block(2.,-7.,3.5,14.,c)
+		block(7.,-7.,1.5,14.,c)
+		block(26.,-2.5,4.,5.,c)
+
+func _canister(c:Color)->void:
+	border(Rect2(-23,-7,18,18),c,1.8)
+	block(-21.,-5.,14.,14.,Color(c,.72))
+	border(Rect2(-20,-11,12,4),c,1.6)
+	for puff in [Vector3(1,3,4),Vector3(8,-1,5),Vector3(15,-5,6),Vector3(23,-4,7)]:
+		var p:=Vector2(puff.x,puff.y)
+		disk(p,puff.z+1.,HALO)
+		disk(p,puff.z,Color(c,.86))
+
+func _extinguisher(c:Color)->void:
+	ring(Vector2(3,-2),6.,c,1.8,PI,TAU)
+	block(-3.,-2.,12.,13.,Color(c,.75))
+	border(Rect2(-3,-2,12,13),c,1.6)
+	stroke(Vector2(3,-7),Vector2(3,-12),c,2.4)
+	stroke(Vector2(3,-12),Vector2(17,-10),c,2.)
+	stroke(Vector2(3,-12),Vector2(15,-15),c,1.7)
+	draw_polyline(PackedVector2Array([Vector2(2,-11),Vector2(-5,-11),Vector2(-10,-6),Vector2(-13,5)]),c,1.8,true)
+	stroke(Vector2(-13,4),Vector2(-15,10),c,4.)
+	block(-3.,6.,12.,1.8,INK)
+
 func _supplies(s:Dictionary)->void:
-	var x:=mid.x-245.
-	var y:=height-98.
 	var practice:bool=game.cfg.mission==3
-	for i in 2:
-		var sx:=x+i*107.
-		var active:bool=i==s.ammo
-		block(sx,y,104.,52.,Color(BLACK,.92 if active else .74))
-		if active:border(Rect2(sx,y,104.,52.),GOLD,1.8)
-		word(sx+9.,y+20.,str(i+1),15,GOLD if active else BONE,numeric,0,true)
-		var c:=BONE if active else Color("dadacf")
-		word(sx+27.,y+21.,"ББ" if i==0 else "ОФ",16,c,head,0,true)
-		word(sx+90.,y+40.,"∞" if practice else str(s.stock[i]),20,c,strong,2,true)
-		var p:=Vector2(sx+31.,y+36.)
-		block(p.x-10.,p.y-3.,19.,6.,c)
-		block(p.x-12.,p.y-5.,2.,10.,c)
-		poly(PackedVector2Array([p+Vector2(9,-3),p+Vector2(15,0),p+Vector2(9,3)]),c)
-		if active and s.loading>.0:block(sx,y+49.,104.*(1.-clampf(s.loading/s.cycle,0.,1.)),3.,GOLD)
-	for i in 2:
-		var sx:=x+227.+i*133.
-		block(sx,y,130.,52.,Color(BLACK,.77))
-		var left:int=s.smoke if i==0 else s.bottles
-		if left<=0:
-			word(sx+65.,y+21.,"Дымовые шашки" if i==0 else "Огнетушители",15,BONE,f,1,true,122.)
-			word(sx+65.,y+43.,"Нет",16,GOLD,strong,1,true)
-			continue
-		var label:="Дым" if i==0 else "Тушить"
-		if i==1 and s.blaze>0.:border(Rect2(sx,y,130.,52.),GOLD,1.8)
-		word(sx+11.,y+23.,"Q" if i==0 else "F",15,GOLD,numeric,0,true)
-		word(sx+34.,y+23.,label,16,BONE,strong,0,true)
-		var count:="× "+str(left)
-		if i==0 and s.smoke_wait>0.:count="%.0f с"%ceilf(s.smoke_wait)
-		word(sx+116.,y+44.,count,15,BONE,numeric,2,true)
+	for i in 4:
+		var x:=mid.x-288.+i*144.
+		var y:=height-94.
+		var selected:bool=i==s.ammo
+		var left:int=s.stock[i] if i<2 else (s.smoke if i==2 else s.bottles)
+		var empty:=left<=0 and not (i<2 and practice)
+		var c:=AMBER if selected else FACE
+		if i>0:_hair(Vector2(x,y+2.),Vector2(x,y+48.),Color(FACE,.61),1.)
+		if empty and i>=2:
+			word(x+72.,y+15.,"Дымовые шашки" if i==2 else "Огнетушители",15,SOFT,strong,1,true,137.)
+		else:
+			_key_tag(Vector2(x+29.,y+9.),KEYS[i],c)
+			var label:String=SUPPLIES[i]
+			if i==2 and game.rig.look_contact.get("kind","")=="smoke":label="Завеса"
+			if i==3 and s.blaze>0.:label="Баллон"
+			word(x+51.,y+15.,label,17,c,head,0,true,87.)
+		var count:="∞" if i<2 and practice else str(left)
+		if empty:
+			c=SMOKE
+			if i>=2:count="Нет"
+		elif i==2 and s.smoke_wait>0.:
+			count="%d с"%ceili(s.smoke_wait)
+		if i==3 and s.blaze>0. and not empty:c=AMBER
+		_local(Vector2(x+48.,y+38.))
+		match i:
+			0,1:_cartridge(i==0,c)
+			2:_canister(c)
+			3:_extinguisher(c)
+		_local(Vector2.ZERO)
+		word(x+124.,y+45.,count,22 if i<2 else 19,AMBER if empty else FACE,strong,2,true,48.)
+		if selected:
+			block(x+14.,y+53.,115.,3.,HALO)
+			block(x+14.,y+53.,115.*_loaded(s),3.,AMBER)
 	var alert:=_condition(s)
 	if not game.cfg.hints:return
 	if practice:_tips(RANGE_TIPS,1)
-	elif alert:return
 	elif game.rig.free:_tips(LOOK_TIPS,1)
-	else:_tips(OPTIC_TIPS if game.rig.scope>0 else DRIVE_TIPS,0)
+	elif not alert:_tips(OPTIC_TIPS if game.rig.scope>0 else DRIVE_TIPS,0)
+
+func _water(s:Dictionary,on_map:=false)->void:
+	# Read seconds accumulated, never advance a second clock in the renderer.
+	var depth:=float(s.get("depth",0.0))
+	var flood:=float(s.get("flood",0.0))
+	if not is_finite(depth):depth=0.
+	if not is_finite(flood):flood=0.
+	if (depth<WATER_NOTICE and flood<=0.) or not s.get("live",true):return
+	var y:=9. if on_map else 95.
+	var x:=mid.x-226.
+	var urgent:=flood>0. and bool(s.get("flooded",true))
+	var recovery:=flood>0. and not urgent
+	var c:=enemy if urgent else (TRACE if recovery else AMBER)
+	var left:=clampf(FLOOD_SECONDS-flood,0.,FLOOD_SECONDS)
+	block(x,y,452.,48.,Color(BLACK,.82))
+	block(x,y,4.,48.,c)
+	for j in 2:
+		var a:=Vector2(x+15.,y+23.+j*7.)
+		draw_polyline(PackedVector2Array([a,a+Vector2(6,-4),a+Vector2(12,0),a+Vector2(18,-4),a+Vector2(24,0)]),TRACE,2.,true)
+	word(x+52.,y+20.,"ЗАТОПЛЕНИЕ" if urgent else ("ОТКАЧКА ВОДЫ" if recovery else "ГЛУБОКАЯ ВОДА"),17,c,head,0,true)
+	word(x+52.,y+40.,"Оставайся на мелководье" if recovery else "Двигайся к берегу",16,FACE,strong,0,true)
+	if recovery:block(x+4.,y+46.,448.*flood/FLOOD_SECONDS,2.,c)
+	if depth>0.:
+		word(x+311.,y+29.,("%.1f м"%depth).replace(".",","),18,TRACE,numeric,2,true,88.)
+	if urgent:
+		var seconds:=maxf(.1,ceilf(left*10.-.000001)*.1) if left>0. else 0.
+		word(x+437.,y+32.,("%.1f с"%seconds).replace(".",","),25,c,numeric,2,true,111.)
+		block(x+4.,y+46.,448.*left/FLOOD_SECONDS,2.,c)
 
 func _field_crew(s:Dictionary)->void:
 	var y:=mid.y-236.
@@ -508,8 +716,8 @@ func _instruments()->void:
 	var optic:bool=game.rig.scope>0
 	if optic:_lens_cover()
 	else:draw_texture_rect(vignette,page,false)
-	wash(Rect2(0.,0.,width,136.),Color(.003,.011,.01,.5),Color(.011,.018,.016,0.),true)
-	wash(Rect2(0.,height-193.,width,193.),Color(.011,.018,.016,.0),Color(.006,.013,.012,.66),true)
+	wash(Rect2(0.,0.,width,111.),Color(.003,.011,.01,.38),Color(.011,.018,.016,0.),true)
+	wash(Rect2(0.,height-165.,width,165.),Color(.011,.018,.016,.0),Color(.006,.013,.012,.58),true)
 	_heading_ticks(game.rig.pan)
 	_markers(optic)
 	_sight(optic)
@@ -520,3 +728,4 @@ func _instruments()->void:
 	if game.field_panel:_field_crew(s)
 	_last_strike()
 	_driver_message(s)
+	_water(s)

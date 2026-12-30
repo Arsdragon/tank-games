@@ -138,7 +138,8 @@ func wreck(v: Vehicle, attacker: int, cause: String) -> void:
 	v.drive_mode = "Выбыл"
 	v.seats_wait = 0.0
 	v.stun = 0.0
-	events.append({"kind": "wreck", "id": v.id, "p": v.pose.origin, "by": attacker, "reason": cause})
+	var loss:="sink" if v.flood >= Vehicle.FLOOD_TIME else "wreck"
+	events.append({"kind": loss, "id": v.id, "p": v.pose.origin, "by": attacker, "reason": cause})
 	for other in vehicles:
 		if other.live:
 			other.plan_at = minf(other.plan_at, clock + 0.09 * other.id)
@@ -277,6 +278,14 @@ func _tick(dt: float, controls: Dictionary, edge: bool) -> void:
 		if v.live:
 			v.drive(land, dt, cmd)
 	_contacts()
+	var driver:=vehicles[0]
+	if driver.active and driver.live:
+		driver.water_step(land,dt)
+		if driver.flood >= Vehicle.FLOOD_TIME - .000001:
+			driver.flood = Vehicle.FLOOD_TIME
+			wreck(driver,-1,"Машина затоплена")
+		elif driver.contact_pulse>0.:
+			events.append({"kind":"ram", "id":0, "p":driver.pose.origin,"force":driver.contact_pulse})
 	for v in vehicles:
 		if v.live and v.active:
 			v.aim(dt, controls if v.id == 0 else v.decision)

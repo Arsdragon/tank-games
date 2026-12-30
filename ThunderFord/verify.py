@@ -18,6 +18,10 @@ PROJECT = BASE / "ThunderFord"
 
 # Команда (относительно res://), обязательный фрагмент журнала.
 CORE = [
+    ("lab/feedback --test-logic", "FEEDBACK "),
+    ("lab/wake_check --test-logic", "WAKE "),
+    ("lab/hud_feedback --test-logic", "HUD FEEDBACK "),
+    ("lab/death_tail --test-logic", "DEATH "),
     ("lab/emblem --check", "EMBLEM "),
     ("lab/flow", "FLOW "),
     ("lab/engage", "ENGAGEMENT "),

@@ -15,6 +15,7 @@ const FLARE := Color(1.,.57,.22)
 const BLAZE := Color(1.,.26,.043)
 const WHITE := Color(1.,.94,.76)
 const SPRAY := Color(.75,.83,.86)
+const FOAM := Color(.87,.92,.91)
 const SOOT := Color(.32,.348,.35)
 const PORTS := [Vector3(.756,1.493,3.037),Vector3(.812,1.445,3.053)]
 const GAUGE := 1.265
@@ -40,6 +41,7 @@ class Puff:
 	var depth:float
 	var source:int
 	var owner:int
+	var ridge:Vector3 # horizontal tangent of a foam crest, zero for round cards
 
 class Shard:
 	var p:Vector3
@@ -50,6 +52,7 @@ class Shard:
 	var w:float
 	var length:float
 	var water:bool
+	var owner:int
 	var contact:float
 
 # Each outlet has its own spacing and random stream. Camera changes and
@@ -71,6 +74,7 @@ class Trail:
 	var pipe:=1.
 	var exhaust:Outlet
 	var fire:Outlet
+	var bow:Outlet
 	var belts:Array[Outlet]
 	func _init(id:int,base:Transform3D,type:int,alive:bool) -> void:
 		pose=base
@@ -80,6 +84,7 @@ class Trail:
 		exhaust=Outlet.new(key+1)
 		fire=Outlet.new(key+2)
 		belts=[Outlet.new(key+3),Outlet.new(key+4)]
+		bow=Outlet.new(key+5)
 		if id%2:pipe=-1.
 
 var arrays:Array[MultiMesh]=[]
@@ -103,7 +108,27 @@ var _clip:=.095
 var _view:=Vector2.ONE
 var _has_height:=false
 var _has_road:=false
-var light:OmniLight3D
+## A single projected light for a blast. Its falloff is evaluated on the
+## visible surfaces, so no per-object light list changes during a shot.
+class Pulse extends MeshInstance3D:
+	var shader:=ShaderMaterial.new()
+	var light_energy:=0.:
+		set(value):
+			light_energy=value
+			shader.set_shader_parameter("power",value)
+			visible=value>.001
+	func _init()->void:
+		var panel:=QuadMesh.new()
+		panel.size=Vector2(2.,2.)
+		shader.shader=preload("res://vfx/pulse.gdshader")
+		shader.render_priority=1
+		panel.material=shader
+		mesh=panel
+		cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		custom_aabb=AABB(Vector3.ONE*-15.,Vector3.ONE*30.)
+		visible=false
+
+var light:Pulse
 var light_time:=0.
 var light_start:=0.
 var elapsed:=0.
@@ -119,6 +144,7 @@ var quality:=1:
 			light_time=0.
 			light_start=0.
 			light.light_energy=0.
+			light.visible=false
 var rng:=RandomNumberGenerator.new()
 var last_debris:=-1.
 var emitted:=PackedInt32Array()
@@ -165,16 +191,33 @@ func build(mode:int)->void:
 		draw.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(draw)
 	f.close()
-	light=OmniLight3D.new()
-	light.light_color=Color(1.,.67,.31)
-	light.light_energy=0.
-	light.omni_range=15.
-	light.shadow_enabled=false
+	light=Pulse.new()
 	add_child(light)
 	for i in MAX_PUFFS:_free.append(Puff.new())
 	for i in MAX_SHARDS:_spare.append(Shard.new())
 	emitted.resize(Source.size())
 	reset()
+	if DisplayServer.get_name()!="headless":
+		RenderingServer.frame_pre_draw.connect(_warm_flash,CONNECT_ONE_SHOT)
+
+# Compile the transparent passes on the first garage frame. The zero
+# intensity panel and fully transparent quads are invisible to the player.
+func _warm_flash()->void:
+	if not is_inside_tree():return
+	if light.light_energy<=.001:
+		light.extra_cull_margin=1500.
+		light.visible=true
+	for j in 4:
+		if counts[j]!=0:continue
+		arrays[j].set_instance_transform(0,Transform3D(Basis(right,up,-forward),front+forward*7.))
+		arrays[j].set_instance_color(0,Color(0.,0.,0.,0.))
+		arrays[j].visible_instance_count=1
+	RenderingServer.frame_post_draw.connect(_end_warmup,CONNECT_ONE_SHOT)
+
+func _end_warmup()->void:
+	light.extra_cull_margin=0.
+	light.visible=light.light_energy>.001
+	for j in 4:arrays[j].visible_instance_count=counts[j]
 
 func reset()->void:
 	rng.seed=SEED
@@ -209,6 +252,7 @@ func reset()->void:
 	for group in arrays:group.visible_instance_count=0
 	if light:
 		light.light_energy=0.
+		light.visible=false
 		light.position=Vector3.ZERO
 
 func _spray(amount:float)->int:
@@ -239,7 +283,7 @@ func _move_puff(item:Puff,dt:float)->void:
 		item.v=item.v.lerp(target,drag)
 
 func puff(p:Vector3,v:Vector3,tint:Color,a:float,span:float,size:float,life:float,kind:=-1,heat:=0.,
-		source:=Source.OTHER,owner:=-1,age:=0.,noise:RandomNumberGenerator=rng)->void:
+		source:=Source.OTHER,owner:=-1,age:=0.,noise:RandomNumberGenerator=rng,ridge:=Vector3.ZERO)->void:
 	if life<=age or a<.007:return
 	var idx:=noise.randi_range(0,1) if kind<0 else kind
 	if idx<2 and LIMIT[idx]-_used[idx]<16 and LIMIT[1-idx]-_used[1-idx]>LIMIT[idx]-_used[idx]:
@@ -265,6 +309,7 @@ func puff(p:Vector3,v:Vector3,tint:Color,a:float,span:float,size:float,life:floa
 	item.heat=heat
 	item.source=source
 	item.owner=owner
+	item.ridge=ridge
 	item.time=0.
 	if age>0.:_move_puff(item,age)
 	item.time=age
@@ -278,7 +323,7 @@ func _move_shard(mote:Shard,dt:float)->void:
 	mote.v=mote.v.lerp(TERMINAL,drag)
 	mote.left-=dt
 
-func _spark(pos:Vector3,vel:Vector3,tint:Color,life:float,width:float,reach:float,water:=false,age:=0.)->void:
+func _spark(pos:Vector3,vel:Vector3,tint:Color,life:float,width:float,reach:float,water:=false,age:=0.,owner:=-1)->void:
 	if age>=life:return
 	if _spare.is_empty():
 		refused_shards+=1
@@ -292,6 +337,7 @@ func _spark(pos:Vector3,vel:Vector3,tint:Color,life:float,width:float,reach:floa
 	mote.w=width
 	mote.length=reach
 	mote.water=water
+	mote.owner=owner
 	mote.contact=1.
 	if age>0.:_move_shard(mote,age)
 	if water and mote.p.y<=0. and mote.v.y<0.:
@@ -337,7 +383,7 @@ func _pressure(land)->void:
 			var at:=Vector2(p.x,p.z)
 			var wet:bool=land.wet(at)
 			var y:=_floor_at(land,at,wet,center.y-2.29)
-			if absf(center.y-y)>4.4:continue
+			if y<0. or absf(center.y-y)>4.4:continue
 			p.y=y+.16+radial.y
 			if wet:
 				var life:=rng.randf_range(.33,.55)
@@ -382,6 +428,17 @@ func _blast(p:Vector3)->void:
 		puff(p,v,BLAZE.lerp(WHITE,rng.randf()*.82),.92,3.3,rng.randf_range(5.,9.),rng.randf_range(.44,.94),2,0.,Source.GLOW)
 		puff(p,v*1.17,ASH.lerp(DIRT,rng.randf()*.42),.91,1.9,rng.randf_range(4.,9.),rng.randf_range(2.2,5.),-1,.49,Source.BLAST)
 
+func house_break(p:Vector3,extent:Vector3,axis:Vector3)->void:
+	if p.distance_squared_to(front)>186.*186.:return
+	var other:=axis.cross(Vector3.UP)
+	var n:=_spray(16)
+	for i in n:
+		var angle:=TAU*i/n+rng.randf_range(-.15,.15)
+		var outward:=axis*cos(angle)+other*sin(angle)
+		var off:=axis*cos(angle)*extent.x+other*sin(angle)*extent.z
+		var src:=p+off*.75+Vector3.UP*rng.randf_range(.38,extent.y*.44)
+		puff(src,outward*rng.randf_range(.9,2.8)+Vector3.UP*.85,Color(.49,.42,.333),.51,1.28,3.27,1.36,-1,0.,Source.DEBRIS)
+
 func breakage(p:Vector3,kind:String)->void:
 	if elapsed-last_debris<.035 or p.distance_squared_to(front)>325.*325.:return
 	last_debris=elapsed
@@ -417,7 +474,9 @@ func _exhaust(id:int,tr:Trail,base:Transform3D,dt:float,strength:float,fade:floa
 		tr.pipe=-tr.pipe
 		var vel:=mount.basis.z*dice.randf_range(1.34,1.9)+Vector3.UP*dice.randf_range(.3,.53)
 		vel+=tr.momentum*.12
-		puff(mount*pipe,vel,SOOT,(.25+.14*strength)*fade,.38,dice.randf_range(1.46,1.91),
+		var port:=mount*pipe
+		if port.y<=0.:continue
+		puff(port,vel,SOOT,(.25+.14*strength)*fade,.38,dice.randf_range(1.46,1.91),
 				dice.randf_range(.82,1.08),-1,0.,Source.PIPE,id,age,dice)
 
 func _fire(id:int,tr:Trail,base:Transform3D,dt:float,wreck_age:float)->void:
@@ -440,36 +499,101 @@ func _fire(id:int,tr:Trail,base:Transform3D,dt:float,wreck_age:float)->void:
 			puff(origin+_perturb(.32,.39+hot,dice),v,color,.92*strength,1.41,dice.randf_range(7.2,8.6),
 					dice.randf_range(5.1,6.1),-1,.06+.28*hot,Source.PLUME,id,age,dice)
 
-func _contact(land,mount:Transform3D,id:int,side:float,sign_z:float,power:float,age:float,dice:RandomNumberGenerator)->void:
+# Thin secondary foam first, leaving reserve for shots and paired crests.
+func _foam_room()->int:
+	return mini(_free.size(),LIMIT[0]+LIMIT[1]-_used[0]-_used[1])
+
+# At the largest suspension slope a leading shoe is less than 2 m below
+# the centre. Check the centre support too: a shoe can overhang the deck.
+func _can_reach_water(land,p:Vector3)->bool:
+	return p.y<2.4 and (not _has_height or land.height(Vector2(p.x,p.z))<2.4)
+
+# Snapshot depth tunes displacement, but cannot wet a dry corner.
+func _immersion(land,at:Vector2,depth:float)->float:
+	if not land.wet(at):return 0.
+	var local:float=-land.height(at) if _has_height else .35
+	var bite:=smoothstep(.025,.22,local)
+	var strength:=.42+.58*smoothstep(.05,.95,lerpf(local,depth,.55))
+	return bite*strength*(1.-smoothstep(1.28,2.58,depth))
+
+func _bow(land,id:int,tr:Trail,base:Transform3D,dt:float,span:float,fade:float,depth:float)->void:
+	# Sample both leading shoes at the same distance, including in reverse.
+	# Pitch, recoil, a pivot and repeated physics poses cannot pump the bow.
+	var axis:=Vector3(base.basis.z.x,0.,base.basis.z.z).normalized()
+	var run:=(base.origin-tr.pose.origin).dot(axis)
+	var speed:=minf(absf(run)/span,14.)
+	var drive:=smoothstep(.2,1.4,speed)*(.31+.69*smoothstep(.8,10.,speed))*fade
+	if drive<.025:return
+	var outlet:=tr.bow
+	var dice:=outlet.noise
+	outlet.remaining-=absf(run)
+	while outlet.remaining<=0.:
+		var t:=1.+outlet.remaining/absf(run)
+		outlet.remaining+=(.31+.027*speed)*dice.randf_range(.88,1.12)/RATE[quality]
+		var room:=_foam_room()
+		if room<40:continue
+		var mount:=tr.pose.interpolate_with(base,t)
+		if not _can_reach_water(land,mount.origin):continue
+		var lip:=dice.randf()<smoothstep(48.,142.,room)
+		var drops:=(1.+quality)*smoothstep(56.,160.,_spare.size())
+		var age:=dt*(1.-t)
+		var ahead:=Vector3(mount.basis.z.x,0.,mount.basis.z.z).normalized()*signf(run)
+		var nose:=mount.origin+ahead*2.79
+		nose.y=.045
+		for side in [-1.,1.]:
+			var out:=ahead.cross(Vector3.UP)*float(side)
+			var p:=nose+out*(GAUGE+.15)
+			var power:=drive*_immersion(land,Vector2(p.x,p.z),depth)
+			if power<.02:continue
+			# Two swept half-crests meet just ahead of the hull. Check the
+			# inner end separately on an oblique entry or along a bank.
+			var crest:=nose+out*.71+ahead*.19
+			var swell:=minf(power,drive*_immersion(land,Vector2(crest.x,crest.z),depth))
+			if swell>.02:
+				var life:=.17+.07*swell
+				var roll:=ahead*(speed*.81)+out*.51+Vector3.UP*(4.9*life)
+				puff(crest,roll,FOAM,.68*swell,1.84,2.32,life,-1,0.,Source.WAKE,id,age,dice,
+						(out-ahead*.25).normalized())
+			# A low breaking lip and fine, faster droplets at the outside edge.
+			if lip:
+				var life:=dice.randf_range(.21,.27)+.15*power
+				var jet:=ahead*(speed*.4)+out*(1.5+1.55*power)+Vector3.UP*(4.9*life)
+				puff(p,jet,SPRAY,.54*power,.34,.55+.47*power,life,-1,0.,Source.WAKE,id,age,dice)
+			var detail:=sqrt(power*(1.-smoothstep(44.,88.,p.distance_to(front))))
+			for j in roundi(drops*detail):
+				var drop:=out*dice.randf_range(1.6,3.6)+ahead*speed*dice.randf_range(.18,.65)
+				drop.y=dice.randf_range(1.25,2.5)+2.15*power
+				_spark(p,drop,Color(.43,.54,.58)*detail,.62,.039,.095,true,age,id)
+
+func _contact(land,mount:Transform3D,id:int,side:float,sign_z:float,power:float,age:float,dice:RandomNumberGenerator,depth:float)->void:
 	var lateral:=mount.basis.x*side
 	var back:=mount.basis.z*sign_z
-	# Sample the leaving and entering ends separately: they can straddle a bank.
-	for end in [1.,-1.]:
-		var p:=mount*Vector3(side*(GAUGE+dice.randf_range(-.06,.15)),0.,sign_z*end*dice.randf_range(1.87,2.34))
-		var at:=Vector2(p.x,p.z)
-		var wet:bool=land.wet(at)
-		if not wet and end<0.:continue
-		p.y=_floor_at(land,at,wet,p.y)
-		var v:=lateral*dice.randf_range(.51,.86)+back*(.4+power*1.48)
-		if wet:
-			p.y+=.075
-			var life:=dice.randf_range(.36,.53)+power*(.18 if end>0. else .08)
-			v.y=4.9*life
-			puff(p,v,SPRAY if end>0. else SMOKE,(.27+.34*power)*(.77 if end<0. else 1.),.72,
-					1.41+.66*power,life,-1,0.,Source.WAKE,id,age,dice)
-			if end<0. and dice.randf()<.35+.6*power:
-				var spray:=lateral*dice.randf_range(1.3,2.7)-back*power
-				spray.y=dice.randf_range(1.6,2.7)+power*1.93
-				_spark(p,spray,Color(.34,.44,.5),.77,.049,.165,true,age)
-		else:
-			p.y+=dice.randf_range(.15,.26)
-			v.y=dice.randf_range(.43,.86)
-			var road:bool=_has_road and land.road(at)
-			var tint:=DIRT.lerp(SMOKE,dice.randf_range(.025,.16) if road else dice.randf_range(0.,.06))
-			puff(p,v,tint,(.12 if road else .26)*power,.56,1.22+1.46*power,
-					dice.randf_range(1.12,1.51),-1,0.,Source.DUST,id,age,dice)
+	var p:=mount*Vector3(side*(GAUGE+dice.randf_range(-.06,.15)),0.,sign_z*dice.randf_range(1.87,2.34))
+	var at:=Vector2(p.x,p.z)
+	var v:=lateral*dice.randf_range(.51,.86)+back*(.4+power*1.48)
+	if land.wet(at):
+		# Churn at the leaving end stays flat against the existing wake marks.
+		if not _can_reach_water(land,mount.origin) or dice.randf()>=smoothstep(68.,158.,_foam_room()):return
+		power*=_immersion(land,at,depth)
+		p.y=.038
+		var life:=.25+.1*power
+		v.y=4.9*life
+		var trail:=back+lateral*.38
+		puff(p,v,SPRAY,.34*power,.76,1.62,life,-1,0.,Source.WAKE,id,age,dice,
+				Vector3(trail.x,0.,trail.z).normalized())
+	else:
+		if _has_height:p.y=land.height(at)
+		# wet() deliberately excludes the last 25 mm of water.
+		if p.y<0.:return
+		p.y+=dice.randf_range(.15,.26)
+		v.y=dice.randf_range(.43,.86)
+		var road:bool=_has_road and land.road(at)
+		var tint:=DIRT.lerp(SMOKE,dice.randf_range(.025,.16) if road else dice.randf_range(0.,.06))
+		puff(p,v,tint,(.12 if road else .26)*power,.56,1.22+1.46*power,
+				dice.randf_range(1.12,1.51),-1,0.,Source.DUST,id,age,dice)
 
-func _tracks_at(land,id:int,tr:Trail,base:Transform3D,dt:float,span:float,fade:float)->void:
+func _tracks_at(land,id:int,tr:Trail,base:Transform3D,dt:float,span:float,fade:float,depth:float)->void:
+	_bow(land,id,tr,base,dt,span,fade,depth)
 	for i in 2:
 		var side:float=2.*i-1.
 		var shoe:=Vector3(side*GAUGE,0.,0.)
@@ -487,7 +611,7 @@ func _tracks_at(land,id:int,tr:Trail,base:Transform3D,dt:float,span:float,fade:f
 			outlet.remaining+=outlet.noise.randf_range(.71,1.16)/RATE[quality]
 			if power>.025:
 				var mount:=tr.pose.interpolate_with(base,fraction)
-				_contact(land,mount,id,side,sign_z,power,dt*(1.-fraction),outlet.noise)
+				_contact(land,mount,id,side,sign_z,power,dt*(1.-fraction),outlet.noise,depth)
 
 func _vehicle_emissions(dt:float,units:Array,land)->void:
 	_frame+=1
@@ -522,7 +646,9 @@ func _vehicle_emissions(dt:float,units:Array,land)->void:
 				if absf(travel_time-span)<.018:span=travel_time
 			tr.momentum=(delta/span).limit_length(14.)
 			tr.idle=0.
-			if live and fade>0.:_tracks_at(land,id,tr,base,dt,span,fade)
+			if live and fade>0.:
+				var depth:=maxf(0.,float(s.get("depth",0.0)))
+				_tracks_at(land,id,tr,base,dt,span,fade,depth if depth>0. else maxf(0.,-base.origin.y))
 		else:
 			# Render can run faster than the fixed physics step.
 			tr.idle=0. if first else minf(.08,span)
@@ -636,7 +762,9 @@ func _advance(dt:float,land)->void:
 	elapsed+=dt
 	light_time=maxf(0.,light_time-dt)
 	var attenuation:=1.-smoothstep(196.,220.,front.distance_to(light.global_position)) if light_time>0. else 0.
-	light.light_energy=light_start*pow(light_time/.124,2.)*attenuation
+	var energy:=light_start*pow(light_time/.124,2.)*attenuation
+	if light.visible or energy>.001:
+		light.light_energy=energy if energy>.001 else 0.
 	for id in burning.keys():
 		if elapsed-float(burning[id])>=64.:burning.erase(id)
 	if dt<1.1:_pressure(land)
@@ -720,7 +848,15 @@ func _draw_puffs()->void:
 		var tint:=item.color
 		if item.heat>0.:tint=tint.lerp(Color(1.,.54,.194),clampf(1.-t/item.heat,0.,1.))
 		tint.a=alpha*smoothstep(_clip,maxf(_clip+.13,diameter*.26),item.depth)
-		_billboard(item.idx,item.p,diameter,item.angle+item.spin*item.time,tint)
+		if item.ridge!=Vector3.ZERO:
+			# Project the tangent like a tracer. A crest seen exactly end-on
+			# has no width and would submit a singular transform.
+			var rim:=item.ridge-(item.p-front)*(item.ridge.dot(forward)/item.depth)
+			if rim.length_squared()<.001:continue
+			rim=rim.limit_length(1.1)*diameter
+			_card(item.idx,item.p,rim,rim.cross(forward)*.19,tint)
+		else:
+			_billboard(item.idx,item.p,diameter,item.angle+item.spin*item.time,tint)
 
 func tick(dt:float,cam:Camera3D,units:Array,clouds:Array,shells:Array,land,optic:bool)->void:
 	if arrays.size()!=4:return
@@ -747,5 +883,9 @@ func tick(dt:float,cam:Camera3D,units:Array,clouds:Array,shells:Array,land,optic
 	_draw_puffs()
 	for mote in shards:
 		var alpha:=mote.contact*smoothstep(.0,.6,mote.left/mote.life)
+		if mote.water and mote.owner>=0:
+			alpha*=smoothstep(0.,.035,mote.life-mote.left)
+			if mote.owner==0 and _scope>0.:
+				alpha*=1.-.97*_scope*(1.-smoothstep(2.,9.,mote.p.distance_to(front)))
 		_stream(mote.p,mote.v,mote.w,mote.length,Color(mote.c,alpha))
 	for i in 4:arrays[i].visible_instance_count=counts[i]

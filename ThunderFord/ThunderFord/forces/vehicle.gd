@@ -39,6 +39,14 @@ var velocity := Vector3.ZERO
 var speed := 0.0
 var angular := 0.0
 var drift := 0.0
+var depth := 0.0
+var flood := 0.0
+var flooded := false
+var contact_pulse := 0.0
+var _wader := false
+var _real_land := false
+var _land_checked := false
+const FLOOD_TIME := 10.0
 var belts := Vector2.ZERO
 var springs := PackedFloat32Array()
 var parts := {}
@@ -200,7 +208,7 @@ func immobilized() -> bool:
 
 
 func can_fire() -> bool:
-	return live and active and not fixing and stun <= 0.0 and crew[1] >= 0 and not faults.has("gun") and not faults.has("breech") and loading <= 0.0 and stock[ammo] > 0
+	return live and active and not (depth > 0.05 and muzzle.y < 0.0) and not fixing and stun <= 0.0 and crew[1] >= 0 and not faults.has("gun") and not faults.has("breech") and loading <= 0.0 and stock[ammo] > 0
 
 
 func cooldown(dt: float) -> bool:
@@ -290,14 +298,43 @@ func ground(land, immediate: bool = false) -> void:
 
 func _resolve_land(land, candidate: Vector2, forward: Vector2) -> Vector2:
 	# Three support circles keep the ends of the hull out of walls even during a pivot.
-	var center: Vector2 = land.resolve(candidate, 1.61)
 	var end := forward * 1.62
+	if _wader:
+		var allowed: Vector2 = land.resolve_hull(candidate, 1.61)
+		allowed = land.resolve_hull(allowed + end, 1.57) - end
+		return land.resolve_hull(allowed - end, 1.57) + end
+	var center: Vector2 = land.resolve(candidate, 1.61)
 	center = land.resolve(center + end, 1.57) - end
 	center = land.resolve(center - end, 1.57) + end
 	return center
 
 
+func water_step(land, dt:float) -> void:
+	# Water accumulation continues at rest. Hysteresis stops the warning
+	# flickering when a track rides over the edge of the gravel shelf.
+	if not _wader:return
+	depth = land.depth_at(p)
+	var limit := 1.42 if type == 0 else 1.54
+	if depth > limit:
+		flooded = true
+	elif depth < limit - .12:
+		flooded = false
+	if flooded:
+		flood = minf(FLOOD_TIME, flood + dt)
+	else:
+		flood = maxf(0., flood - dt * (3. if depth < .55 else 1.6))
+	if depth > 1.18 and blaze > 0.:
+		blaze = 0.
+		arson = -1
+
+
 func drive(land, dt: float, cmd: Dictionary) -> void:
+	if not _land_checked:
+		_real_land = land.has_method("drive_surface") and land.drive_surface()
+		_wader = id == 0 and _real_land
+		_land_checked = true
+	contact_pulse = 0.0
+	if _wader:depth = land.depth_at(p)
 	var gas := clampf(cmd.get("throttle", 0.0), -1.0, 1.0)
 	var steer := clampf(cmd.get("steer", 0.0), -1.0, 1.0)
 	var stop: bool = fixing or cmd.get("brake", false)
@@ -316,6 +353,11 @@ func drive(land, dt: float, cmd: Dictionary) -> void:
 			ground(land)
 		return
 	var grip: float = clampf(land.traction(p), 0.36, 1.1)
+	var immersion := smoothstep(.18,1.83,depth)
+	if immersion > 0.:
+		# Tracks still bite into the river bed. Preserve enough reverse
+		# traction to climb back out while the warning is active.
+		grip = maxf(grip,.56 if type == 0 else .60)
 	var prior_speed := speed
 	var top := 13.6 if type == 0 else 10.8
 	if gas < 0.0:
@@ -324,6 +366,9 @@ func drive(land, dt: float, cmd: Dictionary) -> void:
 	var reach := (0.55 + 0.45 * grip) * clampf(1.0 - uphill * 2.45, 0.35, 1.10)
 	if faults.has("fuel"):
 		reach *= 0.62
+	if immersion > 0.:
+		reach *= lerpf(1., .23 if gas >= 0. else .48, immersion)
+		if absf(gas)>.01:reach = maxf(reach,.14 if gas > 0. else .26)
 	var requested := gas * reach * top * (1.0 - 0.32 * absf(steer))
 	var effort := 4.55 if type == 0 else 3.38
 	if gas * speed < 0.0 or absf(requested) < absf(speed):
@@ -335,6 +380,8 @@ func drive(land, dt: float, cmd: Dictionary) -> void:
 	elif crew[0] != 0:
 		effort *= 0.86
 	speed = move_toward(speed, requested, dt * effort * grip)
+	if immersion > 0. and absf(speed)>absf(requested):
+		speed = move_toward(speed, requested, dt * immersion * (.9 + .051 * speed * speed))
 	var turn_rate := (0.91 if type == 0 else 0.71) / (1.0 + absf(speed) * 0.064)
 	var desired_turn := steer * turn_rate * sqrt(grip)
 	# A single bound track drags that side into the skid until the hull stops.
@@ -349,6 +396,17 @@ func drive(land, dt: float, cmd: Dictionary) -> void:
 	var forward := Vector2(-sin(yaw), -cos(yaw))
 	var right := Vector2(-forward.y, forward.x)
 	var requested_position := p + (forward * speed + right * _side_speed) * dt
+	if _real_land and (absf(speed) > .04 or absf(angular) > .06 or absf(gas) > .1):
+		var motion := (forward * speed + right * _side_speed).normalized()
+		if absf(speed) < .08 and absf(gas) > .1:motion = forward * signf(gas)
+		var impact:Vector2 = land.hull_contact(requested_position, forward, motion, absf(speed), type==1, dt, gas*speed >= 0. and absf(gas)>.1)
+		if impact.y > 0.:
+			contact_pulse = impact.y
+			speed *= 1. - impact.x
+			_side_speed *= 1. - impact.x
+			_surge = clampf(_surge - signf(speed) * impact.y * .031,-.05,.05)
+			_heave -= impact.y * .046
+			requested_position = p + (forward * speed + right * _side_speed) * dt
 	var dest := _resolve_land(land, requested_position, forward)
 	var actual := (dest - p) / dt
 	var correction := dest - requested_position
@@ -366,7 +424,7 @@ func drive(land, dt: float, cmd: Dictionary) -> void:
 	p = dest
 	ground(land)
 	velocity = Vector3(actual.x, clampf((pose.origin.y - prior_y) / dt, -1.7, 1.7), actual.y)
-	if absf(speed) > 0.18 or absf(angular) > 0.06:
+	if not _real_land and (absf(speed) > 0.18 or absf(angular) > 0.06):
 		land.rush(p, forward * (-1.0 if speed < 0.0 else 1.0), absf(speed), type == 1)
 
 
@@ -430,6 +488,7 @@ func snapshot() -> Dictionary:
 	display = {
 		"id": id, "team": team, "type": type, "pose": pose, "yaw": yaw,
 		"turn": turn, "lift": lift, "kick": kick, "velocity": velocity,
+		"depth": depth, "flood": flood, "flooded": flooded, "contact_pulse": contact_pulse,
 		"speed": speed, "belts": belts, "springs": springs, "live": live,
 		"active": active, "seen": seen, "last_seen": last_seen, "age": age,
 		"crew": crew, "faults": faults, "blaze": blaze, "scars": scars,

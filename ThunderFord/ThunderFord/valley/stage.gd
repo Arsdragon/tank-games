@@ -189,11 +189,7 @@ func clear_changes() -> void:
 	_prints.clear()
 	_sync_ink()
 	_collapse.clear()
-	# A settled prop can keep its batch index when restored. In that case
-	# Assembly's index cache would skip uploading the upright pose and tint.
-	if not _dressing._restored.is_empty():
-		for batch in _dressing._batches:
-			batch.indices.fill(-1)
+	# Assembly keeps the dense indices and refreshes only changed poses.
 	_dressing.restore()
 	if _eye.is_finite():
 		_dressing.refresh(_eye,_forward,_focus)
@@ -214,7 +210,7 @@ func tick(delta: float, eye: Vector3, vehicles: Array) -> void:
 		_prints.event(record)
 		if record.op=="break":
 			_collapse.event(record,eye)
-			_dressing.invalidate()
+			_dressing.changed_prop(record.id)
 		_cursor+=1
 	var center := _prints.center
 	_prints.tick(delta,eye,vehicles)

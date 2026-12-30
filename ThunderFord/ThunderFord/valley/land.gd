@@ -3,6 +3,7 @@ extends RefCounted
 ## The valley in metres. The simulation never needs to instantiate a Node.
 ## See lab/earth.py for the survey, grid construction and map authoring.
 signal broken(p: Vector3, kind: String)
+signal crumbling(p:Vector3,extent:Vector3,axis:Vector3)
 
 const SIZE := 1281
 const SPAN := 640
@@ -126,6 +127,11 @@ func road(p: Vector2) -> bool:
 func wet(p: Vector2) -> bool:
 	return absf(p.y)<58 and height(p)<-.025
 
+# Deck height belongs to vehicles crossing the bridge, bed height to waders.
+func depth_at(p: Vector2) -> float:
+	if absf(p.y)>58.:return 0.
+	return maxf(0.,WATER-height(p))
+
 func _slot(p: Vector2) -> int:
 	return clampi(int(p.x+SPAN)>>4,0,79)+CELLS*clampi(int(p.y+SPAN)>>4,0,79)
 
@@ -144,7 +150,10 @@ func _deep(p: Vector2, r: float) -> bool:
 
 # Godot's Object.free() is reserved, so this query is called is_free().
 func is_free(p: Vector2, r: float=2.0) -> bool:
-	if absf(p.x)>LIMIT-r or absf(p.y)>LIMIT-r or _deep(p,r):
+	return _open_for(p,r,false)
+
+func _open_for(p: Vector2, r:float, wading:bool)->bool:
+	if absf(p.x)>LIMIT-r or absf(p.y)>LIMIT-r or (not wading and _deep(p,r)):
 		return false
 	if r<=5.0:
 		for q: S in _fixed[_slot(p)]:
@@ -159,11 +168,22 @@ func is_free(p: Vector2, r: float=2.0) -> bool:
 	return true
 
 func resolve(p: Vector2, r: float) -> Vector2:
+	return _resolve(p,r,false)
+
+func drive_surface()->bool:
+	return not _cells.is_empty()
+
+func resolve_hull(p: Vector2, r: float) -> Vector2:
+	return _resolve(p,r,true)
+
+func _resolve(p:Vector2,r:float,wading:bool)->Vector2:
 	var edge := LIMIT-r
 	var out := p.clampf(-edge,edge)
 	for pass_id in 5:
 		var prior := out
-		if _deep(out,r):
+		# Spawn, orders and AI routes still choose bridges and safe fords.
+		# A manually driven hull can enter the water anywhere along the bank.
+		if not wading and _deep(out,r):
 			var j := roundi(out.x)+SPAN
 			var low := _left[j]-r-.03
 			var high := _right[j]+r+.03
@@ -200,13 +220,13 @@ func resolve(p: Vector2, r: float) -> Vector2:
 		out=out.clampf(-edge,edge)
 		if out==prior:
 			return out
-	if is_free(out,r):
+	if _open_for(out,r,wading):
 		return out
 	# Congested corners such as adjacent silo foundations.
 	for ring in range(1,17):
 		for ray in 12:
 			var test := out+Vector2.from_angle(ray*TAU/12.0)*(ring*.93)
-			if is_free(test,r):
+			if _open_for(test,r,wading):
 				return test
 	return out
 
@@ -215,7 +235,7 @@ func _touch(q: S) -> void:
 		_dirty.append(q)
 		q.dirty=true
 
-func _smash(q: S, dir: Vector2) -> void:
+func _smash(q: S, dir: Vector2, contact:=Vector3.INF) -> void:
 	if q.down:
 		return
 	_touch(q)
@@ -225,8 +245,12 @@ func _smash(q: S, dir: Vector2) -> void:
 		if _nav!=null:
 			_rebuild_area(q)
 	var p := Vector3(q.p.x,q.y,q.p.y)
-	changes.append({"op":"break","id":q.id,"p":p,"dir":dir.normalized()})
+	var record:Dictionary={"op":"break","id":q.id,"p":p,"dir":dir.normalized()}
+	if contact.is_finite():record.point=contact
+	changes.append(record)
 	broken.emit(p,MATERIAL[q.kind])
+	if q.kind==S.HOUSE or q.kind==S.BARN or q.kind==S.SHED:
+		crumbling.emit(p,Vector3(q.size.x,q.h,q.size.y),Vector3(q.u.x,0,q.u.y))
 
 func rush(p: Vector2, direction: Vector2, speed: float, heavy: bool) -> void:
 	if absf(speed)<.055:
@@ -236,6 +260,70 @@ func rush(p: Vector2, direction: Vector2, speed: float, heavy: bool) -> void:
 		if q.down or q.distance_squared(p)>radius*radius:
 			continue
 		_smash(q,direction if speed>=0. else -direction)
+
+static func _barrier(q:S)->bool:
+	return q.kind==S.WALL or q.kind==S.LOGS or (q.kind==S.BLOCK and q.h<1.5)
+
+static func _work(q:S)->float:
+	if q.kind==S.LOGS:return 3.
+	if q.kind==S.BLOCK:return 2.4
+	return 2. if q.h>1.55 else 1.65
+
+# Kinetic work is represented as a speed reduction. The second component
+# drives a single suspension impulse. Props leave the index logically on
+# first contact, so neither effect can repeat on the same broken obstacle.
+func hull_contact(p:Vector2,forward:Vector2,motion:Vector2,speed:float,heavy:bool,dt:float,pressing:bool)->Vector2:
+	var side:=Vector2(-forward.y,forward.x)
+	var resistance:=0.
+	var bump:=0.
+	var mass_scale:=.79 if heavy else 1.
+	for q:S in _cells[_slot(p)]:
+		if q.down or (not q.fragile and not _barrier(q)):continue
+		var delta:=q.p-p
+		if absf(delta.x)>q.bounds.x+3.7 or absf(delta.y)>q.bounds.y+3.7:continue
+		# Four separating axes. Include the hull extremities before the
+		# three support circles resolve a solid object and stop the vehicle.
+		var fu:=absf(forward.dot(q.u))
+		var fv:=absf(forward.dot(q.v))
+		var along:=delta.dot(forward)
+		var across:=delta.dot(side)
+		if absf(along)>3.22+fu*q.size.x+fv*q.size.y:continue
+		if absf(across)>1.63+fv*q.size.x+fu*q.size.y:continue
+		var u:=delta.dot(q.u)
+		var v:=delta.dot(q.v)
+		if absf(u)>q.size.x+3.22*fu+1.63*fv:continue
+		if absf(v)>q.size.y+3.22*fv+1.63*fu:continue
+		var nearest:=delta-q.u*clampf(u,-q.size.x,q.size.x)-q.v*clampf(v,-q.size.y,q.size.y)
+		var cosine:=motion.dot(nearest.normalized())
+		if cosine<.015 and nearest.length_squared()>.02:continue
+		var hit_speed:=speed*maxf(.08,cosine)
+		var cost:=.08
+		if _barrier(q):
+			var capacity:=_work(q)
+			var gate:=capacity*1.98*mass_scale*sqrt(maxf(.0,1.-q.fatigue/capacity))
+			if hit_speed<gate:
+				# Continued throttle can push a wall over from rest. A hull
+				# that is merely parked alongside it applies no breaking force.
+				if not pressing or cosine<.16:continue
+				_touch(q)
+				q.fatigue+=dt*1.16*cosine/mass_scale
+				if q.fatigue<capacity:continue
+			cost=.16+capacity*.065
+		else:
+			match q.kind:
+				S.HAZEL:cost=.016
+				S.FENCE:cost=.065
+				S.BOX,S.DRUM:cost=.048
+				S.HAY:cost=.056
+				S.CART,S.POLE:cost=.1
+				S.OAK,S.FIR,S.POPLAR,S.APPLE:cost=.074+q.size.x*.29
+				S.SHED:cost=.19
+			if speed<.05 and not pressing:continue
+		var drag:=cost*mass_scale*lerpf(.42,1.,clampf(cosine,0.,1.))
+		resistance+=drag
+		bump=maxf(bump,clampf(.16+drag*2.6,.15,1.)*lerpf(.43,1.,smoothstep(.7,9.,speed)))
+		_smash(q,motion,Vector3(p.x+nearest.x,q.y+.8,p.y+nearest.y))
+	return Vector2(minf(.53,resistance),bump)
 
 func impact(hit: Dictionary, power: float, direction: Vector3) -> void:
 	if hit.is_empty():
@@ -259,11 +347,16 @@ func impact(hit: Dictionary, power: float, direction: Vector3) -> void:
 				changes.append({"op":"pane","p":p,"id":id,"n":hit.n,"key":key})
 				broken.emit(p,"glass")
 		if q.fragile:
-			_smash(q,fwd)
-		elif q.kind==S.WALL or q.kind==S.LOGS:
+			_smash(q,fwd,p)
+		elif (q.kind==S.BARN or q.kind==S.HOUSE) and kind!="glass" and not q.down:
+			_touch(q)
+			var resistance:=5.2 if q.kind==S.BARN else (11.8 if q.h>8.65 else 8.6)
+			q.fatigue+=power if power>=1.5 else power*.60
+			if q.fatigue>=resistance:_smash(q,fwd,p)
+		elif _barrier(q):
 			_touch(q)
 			q.fatigue+=power
-			if q.fatigue>=(2.0 if q.kind==S.WALL else 3.0):
+			if q.fatigue>=_work(q):
 				_smash(q,fwd)
 		if not q.down and kind!="glass":
 			changes.append({"op":"scar","p":p,"id":id,"n":hit.n,"power":power,"mat":kind})

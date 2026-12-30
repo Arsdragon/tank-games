@@ -97,6 +97,7 @@ func _ready()->void:
 	add_child(effects)
 	effects.build(cfg.quality)
 	land.broken.connect(effects.breakage)
+	land.crumbling.connect(effects.house_break)
 	land.broken.connect(audio.shatter)
 	army=Node3D.new()
 	add_child(army)
@@ -143,9 +144,13 @@ func _motion_allowed()->bool:
 
 func _sync_audio()->void:
 	# The result camera moves, but its shells and vehicle states are frozen.
-	audio.hold(not focused or screen==Mode.RESULT or not _motion_allowed())
+	if focused and screen==Mode.RESULT:audio.finish_battle()
+	else:audio.hold(not focused or not _motion_allowed())
 
 func apply_options(geometry:=false)->void:
+	var samples:=Viewport.MSAA_2X if cfg.quality==2 else Viewport.MSAA_DISABLED
+	var viewport:=get_viewport() if is_inside_tree() else null
+	if viewport and viewport.msaa_3d!=samples:viewport.msaa_3d=samples
 	rig.sensitiv=cfg.sensitivity
 	rig.shake_amount=cfg.motion
 	rig.range_auto=cfg.auto_zero
@@ -724,6 +729,8 @@ func _on_event(e:Dictionary)->void:
 	audio.report(e,units)
 	effects.on_event(e)
 	match e.kind:
+		"ram":rig.bump(e.force)
+		"sink":notify_driver("Машина затоплена",NEUTRAL,2.7)
 		"notice":notify_driver(e.text,NEUTRAL,2.65)
 		"fire":
 			if e.id==0:rig.trauma(.64,true)

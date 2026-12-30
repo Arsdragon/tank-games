@@ -115,7 +115,9 @@ func _drive(game: Game, cars: Array, status: Dictionary, cmd: Dictionary) -> voi
 			alternate_post = Vector2.INF
 			blocked_view = 0.0
 			change_angle = false
-		elif focus < 0 and not cars[0].fixing:
+		# A spotted target can be too close to depress the gun. A driver
+		# with a loaded round should relocate instead of aiming forever.
+		elif (focus < 0 or (cars[0].ready and not cmd.trigger and absf(speed) < 0.35)) and not cars[0].fixing:
 			blocked_view += 1.0/60.0
 		else:
 			blocked_view = 0.0

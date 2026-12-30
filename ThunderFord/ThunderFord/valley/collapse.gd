@@ -6,6 +6,8 @@ const S = preload("res://valley/scenery.gd")
 const Assembly = preload("res://valley/assembly.gd")
 const Workshop = preload("res://valley/workshop.gd")
 const Land = preload("res://valley/land.gd")
+const Ruins = preload("res://valley/ruins.gd")
+var ruins:Ruins
 const MOVING := 22
 const SPLINTERS := 238
 const PERMANENT := 164
@@ -66,6 +68,9 @@ func _new(label: String, count: int, model: Mesh, shade: bool) -> MultiMeshInsta
 
 func setup(world: Land, assembly: Assembly, textures: Workshop, level: int) -> void:
 	_land=world
+	ruins=Ruins.new()
+	add_child(ruins)
+	ruins.setup(world,textures.painted)
 	_objects=assembly
 	_k=level
 	for i in MOVING:
@@ -83,6 +88,7 @@ func quality(level: int) -> void:
 	_k=level
 
 func clear() -> void:
+	ruins.clear()
 	for f in _in_flight:
 		if f.visual!=null:
 			f.visual.visible=false
@@ -176,7 +182,7 @@ func _finish(f: Fall) -> void:
 	if f.visual!=null:
 		f.visual.visible=false
 		_free.append(f.visual)
-	if f.kind!=S.WALL:
+	if f.kind!=S.WALL and f.kind!=S.BLOCK:
 		_objects.settle(f.id,_tip(f,1.),_dim(f.color,.84))
 
 func event(record: Dictionary, eye: Vector3) -> void:
@@ -188,6 +194,13 @@ func event(record: Dictionary, eye: Vector3) -> void:
 	dir2=dir2.normalized()
 	var dir := Vector3(dir2.x,0.,dir2.y)
 	var near: bool=eye.distance_squared_to(p)<[78.*78.,117.*117.,169.*169.][_k]
+	if q.kind==S.SHED or q.kind==S.BARN or q.kind==S.HOUSE:
+		ruins.destroy(q,dir,near,record.get("point",p))
+		if near:
+			var strike:Vector3=record.get("point",p-dir*minf(q.size.x,q.size.y))
+			_scatter(strike+Vector3.UP*.56,dir,1 if q.kind==S.HOUSE else 0,2.1)
+			_scatter(p+Vector3.UP*q.h*.71,dir,0,1.4)
+		return
 	var f := Fall.new()
 	f.id=q.id
 	f.kind=q.kind
@@ -216,7 +229,7 @@ func event(record: Dictionary, eye: Vector3) -> void:
 			f.angle=.064
 			f.translation=dir*.73
 			burst=.3
-		S.WALL:
+		S.WALL,S.BLOCK:
 			f.duration=.47
 			f.dims=Vector3(.97,.22,.87)
 			f.translation=Vector3.DOWN*.23
@@ -226,14 +239,12 @@ func event(record: Dictionary, eye: Vector3) -> void:
 			for i in 3:
 				var at := q.p+q.u*((i-1)*q.size.x*.64)
 				_drop(2,Vector3(at.x,_land.height(at),at.y),Vector3(1.35,.68,.58),q.yaw)
-		S.SHED,S.LOGS:
+		S.LOGS:
 			f.angle=.049
 			f.duration=.78
 			f.dims=Vector3(1.07,.147,1.06)
 			f.translation+=Vector3.DOWN*.142
 			burst=1.71
-			if q.kind==S.SHED:
-				_drop(2,p,Vector3(1.44,.95,1.22),q.yaw)
 		S.FENCE:
 			f.duration=.49
 			var away := q.v*(1. if dir2.dot(q.v)>=0 else -1.)
@@ -268,6 +279,7 @@ func event(record: Dictionary, eye: Vector3) -> void:
 
 func tick(dt: float) -> void:
 	if dt<=0.:return
+	if not ruins._active.is_empty():ruins.step(dt)
 	for j in range(_in_flight.size()-1,-1,-1):
 		var f := _in_flight[j]
 		f.age+=dt

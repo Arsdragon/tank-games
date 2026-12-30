@@ -49,6 +49,8 @@ class Belt:
 	var start_fade := .21
 	var remaining := 0.
 	var last_water: float = -10.
+	var last_motion := 0.
+	var foam := 0.
 	var frame := -1
 	var wet := false
 	var wide := false
@@ -266,10 +268,10 @@ func _ground(pool: Pool, at: Vector3, scale: Vector2, angle: float, kind: int, t
 	var basis0 := Basis(Vector3.UP,angle).scaled_local(Vector3(scale.x,1.,scale.y))
 	return pool.place(Transform3D(basis0,at),Color(kind,tone,opacity,1.))
 
-func _ring(p: Vector3, amount: float, active: bool) -> void:
+func _ring(p: Vector3, amount: float, active: bool, opacity: float=.73) -> void:
 	var id := _ground(_ripples,p,Vector2(.34,.34),0.,6,1.,1.)
 	_foam[id]={"time":_clock,"p":p,"power":amount,"life":1.52 if active else 2.21,
-		"yaw":_random.randf()*TAU,"wake":active}
+		"yaw":_random.randf()*TAU,"wake":active,"opacity":opacity}
 
 func _water() -> void:
 	var active := false
@@ -289,7 +291,9 @@ func _water() -> void:
 		var dims := Vector3(.57+.38*scale,1.,1.08+.74*scale) if wake else Vector3(scale,1.,scale*.91)
 		var b := Basis(Vector3.UP,float(record.yaw)).scaled_local(dims)
 		_ripples.mm.set_instance_transform(j,Transform3D(b,p))
-		_ripples.mm.set_instance_custom_data(j,Color(6,1.,(.51 if wake else .73)*(1-t),0. if wake else 1.))
+		var alpha := float(record.opacity)*(1.-t)
+		if wake:alpha*=smoothstep(0.,.05,t)
+		_ripples.mm.set_instance_custom_data(j,Color(6,1.,alpha,0. if wake else 1.))
 	if not active:_ripples.clear()
 
 func _dry(belt: Belt, a: Vector2, b: Vector2, u: Vector2, v: Vector2) -> void:
@@ -321,9 +325,10 @@ func _dry(belt: Belt, a: Vector2, b: Vector2, u: Vector2, v: Vector2) -> void:
 func _wake(belt: Belt, p: Vector2, edge: bool) -> void:
 	belt.start_fade=0.
 	belt.remaining=RUNOUT
-	if _clock-belt.last_water>=(.055 if edge else .14):
+	if belt.foam<.04:return
+	if _clock-belt.last_water>=(.055 if edge else [.21,.14,.12][_level]):
 		var slot := _ripples.cursor
-		_ring(Vector3(p.x,.012,p.y),1.04,true)
+		_ring(Vector3(p.x,.012,p.y),.57+.47*belt.foam,true,.51*belt.foam)
 		var dir := p-belt.p
 		if dir.length_squared()<.0001:dir=belt.forward
 		_foam[slot].yaw=atan2(dir.x,dir.y)
@@ -356,11 +361,12 @@ func _segment(belt: Belt, p: Vector2, forward: Vector2, wet: bool) -> void:
 	belt.forward=forward
 	belt.wet=wet
 
-func _trail(id: int, p: Vector2, phase: float, forward: Vector2, wide: bool) -> void:
+func _trail(id: int, p: Vector2, phase: float, forward: Vector2, wide: bool, visibility: float) -> void:
 	while _belts.size()<=id:
 		_belts.append(Belt.new())
 	var belt := _belts[id]
-	var motion := p.distance_to(belt.previous)
+	var step := p-belt.previous
+	var motion := step.length()
 	var travel := absf(phase-belt.phase)
 	var gap := belt.frame!=_frame-1 or belt.wide!=wide or belt.wreck
 	# Compare consecutive samples, independently of the last emitted mark.
@@ -372,6 +378,13 @@ func _trail(id: int, p: Vector2, phase: float, forward: Vector2, wide: bool) -> 
 		belt.p=p
 		belt.forward=forward
 		belt.wet=_land.wet(p)
+		belt.last_motion=_clock
+	elif motion>.0001:
+		var speed := motion/maxf(.001,_clock-belt.last_motion)
+		belt.last_motion=_clock
+		belt.foam=visibility*smoothstep(.2,1.4,speed)*(.39+.61*smoothstep(.8,9.,speed))
+	else:
+		belt.foam=0.
 	belt.previous=p
 	belt.phase=phase
 	belt.frame=_frame
@@ -382,7 +395,15 @@ func _trail(id: int, p: Vector2, phase: float, forward: Vector2, wide: bool) -> 
 		return
 	var turn := belt.forward.angle_to(forward)
 	var wet := _land.wet(p)
-	if dst<.52 and absf(turn)<.19 and wet==belt.wet and (motion>.0001 or dst<.035):
+	# A leading shoe can cross the bank while its axle is still dry. Use a
+	# quiet expanding ring here, leaving the tread and wet runout untouched.
+	if not wet and not belt.wet and belt.foam>.1 and _clock-belt.last_water>.48:
+		var tip := p+forward*(2.79*signf(step.dot(forward)))
+		if _land.wet(tip):
+			_ring(Vector3(tip.x,.012,tip.y),.65+.53*belt.foam,false,.32*belt.foam)
+			belt.last_water=_clock
+	# A repeated pose can finish a dry ribbon, but must never stamp new foam.
+	if dst<.52 and absf(turn)<.19 and wet==belt.wet and (wet or motion>.0001 or dst<.035):
 		return
 	var pieces := maxi(ceili(dst/.84),ceili(absf(turn)/.21))
 	var start := belt.p
@@ -398,7 +419,7 @@ func _trail(id: int, p: Vector2, phase: float, forward: Vector2, wide: bool) -> 
 		_segment(belt,q,axis,_land.wet(q))
 	_segment(belt,p,forward,wet)
 
-func _vehicle(s: Dictionary) -> void:
+func _vehicle(s: Dictionary, eye: Vector3, dt: float) -> void:
 	var id: int=s.id
 	if id<0 or not s.get("active",true):return
 	var pose: Transform3D=s.pose
@@ -415,8 +436,13 @@ func _vehicle(s: Dictionary) -> void:
 			_belts[id*2+1].wreck=true
 			_ground(_silt,pose.origin,Vector2(7.7,9.1),float(s.yaw),2,1.,.94)
 		return
-	_trail(id*2,c-lateral*Vehicle.HALF_GAUGE,phases.x,forward,wide)
-	_trail(id*2+1,c+lateral*Vehicle.HALF_GAUGE,phases.y,forward,wide)
+	var visibility := 0.
+	# Test the centre support too when a track overhangs the bridge deck.
+	if dt>0. and dt<=.4 and pose.origin.y<2.4 and _land.height(c)<2.4:
+		var depth := maxf(float(s.get("depth",0.0)),-pose.origin.y)
+		visibility=(1.-smoothstep(139.,172.,pose.origin.distance_to(eye)))*(1.-smoothstep(1.28,2.58,depth))
+	_trail(id*2,c-lateral*Vehicle.HALF_GAUGE,phases.x,forward,wide,visibility)
+	_trail(id*2+1,c+lateral*Vehicle.HALF_GAUGE,phases.y,forward,wide,visibility)
 
 func _scar(p: Vector3, normal: Vector3, id: int, kind: int, size: float) -> void:
 	var horizontal := (Vector3.UP if absf(normal.y)<.92 else Vector3.RIGHT).cross(normal).normalized()
@@ -476,7 +502,7 @@ func tick(dt: float, eye: Vector3, vehicles: Array) -> void:
 	_max_step=clampf((maxf(dt,8./60.) if dt>=.066 else dt)*20.+.32,.8,3.75)
 	_recenter(eye)
 	for v: Dictionary in vehicles:
-		_vehicle(v)
+		_vehicle(v,eye,dt)
 	_flush()
 	if _ripples.used>0:
 		_water()

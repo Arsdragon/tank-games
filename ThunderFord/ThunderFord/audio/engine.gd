@@ -38,6 +38,8 @@ var _water:=0.
 var _dip:=0.
 var _bus:StringName=&"Master"
 var _stop_us:=-1
+var _wreck:AudioStreamPlayer
+var _tail_start_us:=0
 
 func _load_bank()->void:
 	var f:=FileAccess.open(SOURCE,FileAccess.READ)
@@ -170,14 +172,22 @@ func _sync_output()->void:
 	if _bus==&"Master":return
 	# stop() fades the old voices over one mixer block. Even a same-frame
 	# restart must leave that block on the muted side of the game bus.
-	var allow:=_accepting()
+	var tail:=fade_down and _wreck!=null
+	var allow:=_accepting() or tail
 	var draining:=allow and _draining(_stop_us)
-	set_process(draining)
+	set_process(draining or tail)
 	if allow and not draining:_stop_us=-1
 	AudioServer.set_bus_mute(AudioServer.get_bus_index(_bus),not allow or draining)
 
 func _process(_dt:float)->void:
-	# Enabled only until the first mix following a reset.
+	if fade_down and _wreck!=null:
+		# The simulation clock is frozen. Only travel delays use elapsed time.
+		if not staged.is_empty():
+			_arrivals(clock+(Time.get_ticks_usec()-_tail_start_us)*.000001)
+		# Follow the actual pitched playback, including the first pending 3D mix.
+		var pending:=_wreck.has_stream_playback() or not staged.is_empty() or one_shots.any(func(p):return p.playing)
+		if not pending:_wreck=null
+		elif _stop_us<0:return
 	_sync_output()
 
 func _drop_motor(i:int)->void:
@@ -186,20 +196,25 @@ func _drop_motor(i:int)->void:
 	player.queue_free()
 	motors.erase(i)
 
-func _stop_events()->void:
-	for p in one_shots:p.stop()
-	for p in operator_fx:p.stop()
-	staged.clear()
+func _stop_events(keep:AudioStreamPlayer=null)->void:
+	_wreck=keep
+	for p in one_shots:
+		if keep==null or p.stream!=bank.eruption:p.stop()
+	for p in operator_fx:
+		if p!=keep:p.stop()
+	# Only blasts already in flight may arrive. Never discharge a delayed gun.
+	if keep!=null:staged=staged.filter(func(note):return note.key=="eruption")
+	else:staged.clear()
 
-func _stop_voices()->void:
-	if _bus!=&"Master":AudioServer.set_bus_mute(AudioServer.get_bus_index(_bus),true)
-	_stop_events()
+func _stop_voices(keep:AudioStreamPlayer=null)->void:
+	if keep==null and _bus!=&"Master":AudioServer.set_bus_mute(AudioServer.get_bus_index(_bus),true)
+	_stop_events(keep)
 	for p in streams.values():
 		p.stop()
 		p.volume_db=FLOOR_DB
 	for i in motors.keys():_drop_motor(i)
 	_dip=0.
-	if running:_stop_us=Time.get_ticks_usec()
+	if running and keep==null:_stop_us=Time.get_ticks_usec()
 
 func clear()->void:
 	_stop_voices()
@@ -266,7 +281,23 @@ func pause_manual()->void:
 	_hold_loops(true)
 	AudioServer.unlock()
 
+func finish_battle()->void:
+	# A second UI refresh must neither stop nor restart a terminal blast.
+	if fade_down and _wreck!=null:return
+	if _wreck==null or not _wreck.has_stream_playback():
+		hold(true)
+		return
+	_tail_start_us=Time.get_ticks_usec()
+	fade_down=true
+	AudioServer.lock()
+	_stop_voices(_wreck)
+	_sync_output()
+	AudioServer.unlock()
+
 func hold(value:bool)->void:
+	if _wreck!=null:
+		if fade_down:_stop_voices()
+		_wreck=null
 	if value==fade_down:
 		# A strict hold (e.g. focus loss) overrides even a pending release.
 		if value:_sync_output()
@@ -281,19 +312,21 @@ func hold(value:bool)->void:
 func _db(gain:float)->float:
 	return clampf(linear_to_db(maxf(.00001,gain*volume)),FLOOR_DB,-1.)
 
-func inside(key:String,gain:float=.4,speed:=1.)->void:
-	if not _accepting() or (menu and key!="switch") or not bank.has(key):return
+func inside(key:String,gain:float=.4,speed:=1.)->AudioStreamPlayer:
+	if not _accepting() or (menu and key!="switch") or not bank.has(key):return null
 	# Leave a little space in the running gear for transients in the cab.
 	match key:
 		"main","heavy","punch","clang","glance":_dip=maxf(_dip,.28)
 		"seat","load","hiss","pass":_dip=maxf(_dip,.21)
 	emitted+=1
 	var player:=operator_fx[slot2]
+	if player==_wreck:_wreck=null
 	slot2=(slot2+1)%operator_fx.size()
 	player.stream=bank[key]
 	player.volume_db=_db(gain)
 	player.pitch_scale=clampf(speed,.35,2.3)
 	if not muted:player.play()
+	return player
 
 func spot(key:String,pos:Vector3,gain:=.78,speed:=1.)->void:
 	if not _accepting() or menu or not bank.has(key) or staged.size()>=60:return
@@ -301,6 +334,12 @@ func spot(key:String,pos:Vector3,gain:=.78,speed:=1.)->void:
 	if dist>680.:return
 	staged.append({"time":clock+maxf(0.,(dist-11.)/342.),"key":key,"pos":pos,"gain":gain,"speed":speed})
 	
+func _arrivals(now:float)->void:
+	for i in range(staged.size()-1,-1,-1):
+		if staged[i].time<=now:
+			_discharge(staged[i])
+			staged.remove_at(i)
+
 func _discharge(note:Dictionary)->void:
 	emitted+=1
 	var player:=one_shots[slot]
@@ -370,7 +409,7 @@ func report(e:Dictionary,units:Array)->void:
 			if victim==0:inside(cue,.68,variation)
 			else:spot(cue,at,.69 if victim>=0 else .52,variation)
 		"wreck":
-			if me:inside("eruption",.75,.87)
+			if me:_wreck=inside("eruption",.75,.87)
 			else:spot("eruption",at,.9,.89)
 		"smoke":
 			if me:inside("hiss",.44,.82)
@@ -455,10 +494,7 @@ func update(dt:float,eye:Vector3,units:Array,throttle:float,wet:bool,optic:bool,
 	mix=lerpf(mix,.27 if menu else (.76 if optic else 1.),minf(dt*7.,1.))
 	_air=lerpf(_air,.023 if optic and not menu else .046,minf(dt*7.,1.))
 	_dip*=exp(-dt*5.)
-	for i in range(staged.size()-1,-1,-1):
-		if staged[i].time<=clock:
-			_discharge(staged[i])
-			staged.remove_at(i)
+	_arrivals(clock)
 	var s:Dictionary=units[0]
 	_running_gear(s,dt,throttle,wet)
 	_layer("air",_air,.88+.08*sin(.51*clock))
